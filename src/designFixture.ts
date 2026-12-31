@@ -1,4 +1,4 @@
-import type { Snapshot } from "./types";
+import type { AddResult, Snapshot } from "./types";
 export function designFixture(): Snapshot {
   return {
     settings: {
@@ -7,6 +7,10 @@ export function designFixture(): Snapshot {
       apiId: "",
       apiHash: "",
       proxyUrl: "",
+      resumeOnStart: true,
+      notifyFinished: true,
+      watchClipboard: true,
+      keepRunning: true,
     },
     account: { connected: false, name: "", username: "" },
     tasks: [
@@ -34,3 +38,6 @@ export function designFixture(): Snapshot {
     })),
   };
 }
+/** Result of adding links that are all new. */
+export const allAdded = async (urls: string[]): Promise<AddResult[]> =>
+  urls.map((url, index) => ({ url, status: "added", taskId: String(index), message: null }));

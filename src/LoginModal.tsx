@@ -261,7 +261,7 @@ export function LoginModal({
                 重新生成二维码
               </button>
             )}
-            <button className="button secondary" onClick={editConfig}>
+            <button className="button" onClick={editConfig}>
               连接设置
             </button>
           </div>

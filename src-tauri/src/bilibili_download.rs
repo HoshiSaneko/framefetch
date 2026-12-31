@@ -1,8 +1,9 @@
 use crate::media_tools::tool;
 use crate::{
     bilibili,
-    engine::{output_name, Engine, Shared},
-    models::{now, DownloadTask, Status},
+    engine::{Engine, Shared},
+    models::{AddResult, DownloadTask, Snapshot, Status},
+    storage_layout::{self, titled, Placement},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +35,8 @@ pub struct Format {
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub author: Option<String>,
+    #[serde(skip)]
+    pub author_id: String,
     pub topics: Vec<String>,
     pub url: String,
     pub title: String,
@@ -314,6 +317,8 @@ fn metadata(v: &Value, url: String) -> Result<Preview, String> {
         author: ["uploader", "channel", "creator"].iter()
             .filter_map(|key| v[*key].as_str()).map(str::trim)
             .find(|name| !name.is_empty()).map(str::to_owned),
+        author_id: v["uploader_id"].as_str().map(str::to_owned)
+            .or_else(|| v["uploader_id"].as_u64().map(|id| id.to_string())).unwrap_or_default(),
         topics: video_topics(v),
         url,
         title: v["title"]
@@ -357,7 +362,9 @@ async fn preview(app: &AppHandle, input: &str) -> Result<Preview, String> {
     .map_err(|_| "视频解析超时，请重试")?
     .map_err(|_| "下载组件启动失败")?;
     if !output.status.success() {
-        return Err(friendly_error(&String::from_utf8_lossy(&output.stderr)));
+        let raw = String::from_utf8_lossy(&output.stderr);
+        crate::logging::write(format!("[bilibili] yt-dlp: {}", raw.trim()));
+        return Err(friendly_error(&raw));
     }
     let v = serde_json::from_slice(&output.stdout).map_err(|_| "视频信息读取失败")?;
     metadata(&v, url)
@@ -396,7 +403,8 @@ pub async fn enqueue_bilibili(
     url: String,
     selection: Selection,
     include_cover: Option<bool>,
-) -> Result<(), String> {
+    force: Option<bool>,
+) -> Result<AddResult, String> {
     bilibili::main_only(&window)?;
     if !["video", "cover", "audio"].contains(&selection.kind.as_str()) {
         return Err("下载类型无效".into());
@@ -428,59 +436,48 @@ pub async fn enqueue_bilibili(
         tool(&app, "ffmpeg")?;
     }
     let mut data = state.0.data.lock().await;
-    if data.tasks.iter().any(|t| {
-        t.url == p.url && (t.bilibili.as_ref() == Some(&selection) || (include_cover && t.bilibili.as_ref().is_some_and(|s| s.kind == "cover"))) && t.status != Status::Canceled
-    }) {
-        return Err("相同下载已在列表中，请继续或重试原任务".into());
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let folder = Path::new(&data.settings.download_dir);
+    let folder = PathBuf::from(&data.settings.download_dir);
     if !folder.is_absolute() {
         return Err("下载目录必须为绝对路径".into());
     }
-    let suffix = match selection.kind.as_str() {
-        "cover" => "封面.jpg",
-        "audio" => "音频.m4a",
-        _ => "视频.mp4",
-    };
-    let file_name = crate::links::safe_file_name(&format!("{}-{suffix}", p.title));
-    let output = folder.join(output_name(&id, &file_name));
-    let mut job = DownloadTask { topics: p.topics, storage: None, xiaohongshu: None,
-        bilibili: Some(selection),
-        discovery: None,
-        batch: None,
-        id,
-        platform: "bilibili".into(),
-        url: p.url,
-        title: p.title,
-        file_name,
-        thumbnail: p.thumbnail,
-        total_bytes: 0,
-        downloaded_bytes: 0,
-        speed: 0,
-        status: Status::Queued,
-        output_path: output.to_string_lossy().into_owned(),
-        created_at: now(),
-        updated_at: now(),
-        error: None,
-        source: p.author.unwrap_or_else(|| "哔哩哔哩".into()),
-        media_id: 0,
-    };
-    crate::storage_layout::initialize(&mut job, folder, &data.tasks);
-    let title = job.title.clone();
-    crate::storage_layout::resolve(&mut job, &title, suffix)?;
-    let cover = if include_cover { Some(companion_cover(&job)?) } else { None };
-    data.tasks.insert(0, job);
-    if let Some(cover) = cover { data.tasks.insert(1, cover); }
+    if !force.unwrap_or(false) {
+        if let Some(found) = data.existing(|t| t.url == p.url && t.bilibili.as_ref() == Some(&selection)) {
+            return Ok(AddResult::existing(&url, found));
+        }
+    }
+    let mut job = DownloadTask::queued("bilibili", "哔哩哔哩", p.url.clone(), p.title.clone(), &folder);
+    job.origin = canonical(&url)?;
+    prepare(&mut job, &p, selection, &mut data)?;
+    let mut added = vec![job];
+    if include_cover {
+        let mut cover = added[0].sibling();
+        prepare(&mut cover, &p, Selection { kind: "cover".into(), format: None }, &mut data)?;
+        added.push(cover);
+    }
+    data.tasks.splice(0..0, added);
     drop(data);
-    state.0.persist(&app).await
+    state.0.persist(&app).await?;
+    Ok(AddResult::added(&url))
 }
-fn companion_cover(video: &DownloadTask) -> Result<DownloadTask, String> {
-    let mut cover = video.clone();
-    cover.id = uuid::Uuid::new_v4().to_string();
-    cover.bilibili = Some(Selection { kind: "cover".into(), format: None });
-    crate::storage_layout::resolve(&mut cover, &video.title, "封面.jpg")?;
-    Ok(cover)
+
+/// Apply resolved metadata and decide the final path once.
+fn prepare(job: &mut DownloadTask, p: &Preview, selection: Selection, data: &mut Snapshot) -> Result<(), String> {
+    job.url = p.url.clone();
+    job.topics = p.topics.clone();
+    job.title = p.title.clone();
+    job.thumbnail = p.thumbnail.clone();
+    if let Some(author) = &p.author { job.source = author.clone(); }
+    if storage_layout::is_pending(job) {
+        let (suffix, ext) = match selection.kind.as_str() { "cover" => (" 封面", "jpg"), "audio" => ("", "m4a"), _ => ("", "mp4") };
+        storage_layout::place(job, &mut data.folders, &data.tasks, Placement {
+            source_key: &p.author_id,
+            source_name: p.author.as_deref().unwrap_or("未知作者"),
+            work_folder: None,
+            file_name: &titled(&p.title, "哔哩哔哩视频", suffix, ext),
+        })?;
+    }
+    job.bilibili = Some(selection);
+    Ok(())
 }
 
 pub fn work_dir(job: &DownloadTask) -> Result<PathBuf, String> {
@@ -545,34 +542,9 @@ async fn stop(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
-fn prepare_default(job: &mut DownloadTask, p: Preview) -> Result<(), String> {
-    let format = p
-        .formats
-        .first()
-        .ok_or("没有可下载的视频格式，请连接 Bilibili 后重试")?
-        .id
-        .clone();
-    let name = crate::links::safe_file_name(&format!("{}-视频.mp4", p.title));
-    let output = Path::new(&job.output_path)
-        .parent()
-        .ok_or("下载目录无效")?
-        .join(output_name(&job.id, &name));
-    job.url = p.url;
-    job.topics = p.topics;
-    if let Some(author) = p.author { job.source = author; }
-    job.title = p.title;
-    job.thumbnail = p.thumbnail;
-    job.file_name = name;
-    job.output_path = output.to_string_lossy().into_owned();
-    if job.storage.is_some() {
-        let title = job.title.clone();
-        crate::storage_layout::resolve(job, &title, "视频.mp4")?;
-    }
-    job.bilibili = Some(Selection {
-        kind: "video".into(),
-        format: Some(format),
-    });
-    Ok(())
+fn default_format(p: &Preview) -> Result<Selection, String> {
+    let format = p.formats.first().ok_or("没有可下载的视频格式，请连接 Bilibili 后重试")?;
+    Ok(Selection { kind: "video".into(), format: Some(format.id.clone()) })
 }
 
 pub async fn transfer(
@@ -592,11 +564,12 @@ pub async fn transfer(
             value = preview(app, &job.url) => value?,
             _ = wait_stopped(control) => return Ok(()),
         };
-        prepare_default(&mut prepared, p)?;
+        let selection = default_format(&p)?;
         let mut data = engine.data.lock().await;
         if control.load(Ordering::SeqCst) != 0 {
             return Ok(());
         }
+        prepare(&mut prepared, &p, selection, &mut data)?;
         let task = data
             .tasks
             .iter_mut()
@@ -709,47 +682,18 @@ pub async fn transfer(
         return Ok(());
     }
     if !status.success() {
+        crate::logging::write(format!("[bilibili] yt-dlp: {}", error.trim()));
         return Err(friendly_error(&error));
     }
     let path = finished.ok_or("下载组件未返回完成文件")?;
     if path.parent() != Some(dir.as_path()) || !path.is_file() {
         return Err("下载文件路径无效".into());
     }
-    commit(engine, job, &path, control, app).await?;
+    engine.finish(&job.id, &path, control).await?;
     if control.load(Ordering::SeqCst) != 0 {
         return Ok(());
     }
     cleanup(job)?;
-    Ok(())
-}
-async fn commit(
-    engine: &Engine,
-    job: &DownloadTask,
-    path: &Path,
-    control: &AtomicU8,
-    app: &AppHandle,
-) -> Result<(), String> {
-    if control.load(Ordering::SeqCst) != 0 {
-        return Ok(());
-    }
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size == 0 {
-        return Err("下载文件为空".into());
-    }
-    crate::work_files::stage_file(path, Path::new(&job.output_path))?;
-    if let Some(t) = engine
-        .data
-        .lock()
-        .await
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == job.id)
-    {
-        t.total_bytes = size;
-        t.downloaded_bytes = size;
-        t.speed = 0;
-    }
-    engine.emit(app);
     Ok(())
 }
 async fn cover(
@@ -783,21 +727,15 @@ async fn cover(
         "image/webp" => "webp",
         _ => return Err("封面返回了不支持的图片格式".into()),
     };
-    let mut prepared = job.clone();
     let output = Path::new(&job.output_path).with_extension(ext);
-    prepared.output_path = output.to_string_lossy().into_owned();
-    prepared.file_name = Path::new(&job.file_name)
-        .with_extension(ext)
-        .to_string_lossy()
-        .into_owned();
     {
         let mut data = engine.data.lock().await;
         if let Some(t) = data.tasks.iter_mut().find(|t| t.id == job.id) {
             if control.load(Ordering::SeqCst) != 0 {
                 return Ok(());
             }
-            t.output_path = prepared.output_path.clone();
-            t.file_name = prepared.file_name.clone();
+            t.output_path = output.to_string_lossy().into_owned();
+            t.file_name = output.file_name().unwrap_or_default().to_string_lossy().into_owned();
             t.status = Status::Downloading;
             t.total_bytes = response.content_length().unwrap_or(0);
         }
@@ -822,7 +760,8 @@ async fn cover(
     }
     f.sync_all().await.map_err(|e| e.to_string())?;
     drop(f);
-    commit(engine, &prepared, &path, control, app).await?;
+    engine.finish(&job.id, &path, control).await?;
+    if control.load(Ordering::SeqCst) != 0 { return Ok(()); }
     cleanup(job)
 }
 async fn wait_stopped(control: &AtomicU8) {
@@ -833,32 +772,6 @@ async fn wait_stopped(control: &AtomicU8) {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn video_and_cover_share_storage_but_have_distinct_files_and_workers() {
-        let root = std::env::temp_dir().join("framefetch-combined-test");
-        let mut video: DownloadTask = serde_json::from_value(serde_json::json!({
-            "id":uuid::Uuid::new_v4().to_string(),"platform":"bilibili",
-            "url":"https://www.bilibili.com/video/BV1xx411c7mD?p=1",
-            "title":"Example","fileName":"pending","totalBytes":0,
-            "downloadedBytes":0,"speed":0,"status":"queued",
-            "outputPath":root.join("pending").to_string_lossy(),
-            "createdAt":1,"error":null,"source":"Author",
-            "bilibili":{"kind":"video","format":"80+30280"}
-        })).unwrap();
-        crate::storage_layout::initialize(&mut video, &root, &[]);
-        crate::storage_layout::resolve(&mut video, "Example", "视频.mp4").unwrap();
-        let cover = companion_cover(&video).unwrap();
-        assert_ne!(video.id, cover.id);
-        assert_eq!(Path::new(&video.output_path).parent(), Path::new(&cover.output_path).parent());
-        assert!(video.output_path.ends_with("视频.mp4"));
-        assert!(cover.output_path.ends_with("封面.jpg"));
-        assert_eq!(video.storage.as_ref().unwrap().work_id, cover.storage.as_ref().unwrap().work_id);
-        assert_eq!(cover.bilibili.as_ref().unwrap().kind, "cover");
-        assert!(cover.bilibili.as_ref().unwrap().format.is_none());
-        assert_ne!(work_dir(&video).unwrap(), work_dir(&cover).unwrap());
-        let jobs = vec![video.clone(), cover];
-        assert_eq!(crate::removal::removal_targets(&jobs, &video.id).len(), 2);
-    }
     use super::*;
     #[test]
     fn cancellation_cleanup_is_confined_to_the_task_directory() {
@@ -880,25 +793,36 @@ mod tests {
         assert!(cleanup(&job).is_err());
         assert!(dir.join("media.part").exists());
     }
+    fn example(author_id: &str) -> Preview {
+        Preview { author: Some("示例UP主".into()), author_id: author_id.into(), topics: vec!["游戏".into()], url: "https://www.bilibili.com/video/BV1xx411c7mD?p=1".into(),
+            title: "Example".into(), thumbnail: Some("https://i0.hdslb.com/cover.jpg".into()), has_audio: true,
+            formats: vec![Format { id: "80+30280".into(), label: "1080P".into() }, Format { id: "64+30280".into(), label: "720P".into() }] }
+    }
     #[test]
-    fn default_link_selects_first_available_video_and_persists_resolved_metadata() {
-        let mut job: DownloadTask=serde_json::from_value(serde_json::json!({"id":"12345678-1234-1234-1234-123456789abc","platform":"bilibili","url":"https://b23.tv/test","title":"待解析","fileName":"pending","totalBytes":0,"downloadedBytes":0,"speed":0,"status":"resolving","outputPath":std::env::temp_dir().join("pending").to_string_lossy(),"createdAt":1,"error":null,"source":"Bilibili"})).unwrap();
-        let p=Preview{author:Some("示例UP主".into()),topics: vec!["游戏".into(), "赛事".into()], url:"https://www.bilibili.com/video/BV1xx411c7mD?p=1".into(),title:"Example".into(),thumbnail:Some("https://i0.hdslb.com/cover.jpg".into()),formats:vec![Format{id:"80+30280".into(),label:"1080P".into()},Format{id:"64+30280".into(),label:"720P".into()}],has_audio:true};
-        prepare_default(&mut job,p).unwrap();
-        assert_eq!(job.topics, vec!["游戏", "赛事"]);
-        assert_eq!(job.source, "示例UP主");
-        let saved: DownloadTask = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
-        assert_eq!(saved.topics, job.topics);
-        assert_eq!(saved.source, "示例UP主");
-        let selection=job.bilibili.as_ref().unwrap();assert_eq!(selection.kind,"video");assert_eq!(selection.format.as_deref(),Some("80+30280"));assert_eq!(job.title,"Example");assert!(job.output_path.ends_with("12345678-Example-视频.mp4"));assert!(job.thumbnail.is_some());
-        let empty=Preview{author:Some("示例UP主".into()),topics: vec!["游戏".into(), "赛事".into()], url:job.url.clone(),title:"Example".into(),thumbnail:None,formats:vec![],has_audio:true};
-        assert!(prepare_default(&mut job,empty).is_err());
-        let mut new_job = job.clone();
-        crate::storage_layout::initialize(&mut new_job, &std::env::temp_dir(), &[]);
-        let p = Preview {author:Some("示例UP主".into()),topics: vec!["游戏".into()], url: job.url.clone(), title: "新作品".into(), thumbnail: None, formats: vec![Format {id:"80+30280".into(),label:"1080P".into()}], has_audio:true};
-        prepare_default(&mut new_job, p).unwrap();
-        assert_eq!(new_job.file_name, "视频.mp4");
-        assert!(Path::new(&new_job.output_path).starts_with(std::env::temp_dir().join("Bilibili")));
+    fn default_link_takes_the_best_video_and_keeps_its_path_on_resume() {
+        let root = std::env::temp_dir().join("framefetch-bili");
+        let (mut data, p) = (Snapshot::default(), example("42"));
+        let mut job = DownloadTask::queued("bilibili", "哔哩哔哩", "https://b23.tv/test".into(), "待解析".into(), &root);
+        prepare(&mut job, &p, default_format(&p).unwrap(), &mut data).unwrap();
+        assert_eq!(job.bilibili.as_ref().unwrap().format.as_deref(), Some("80+30280"));
+        assert_eq!((job.source.as_str(), job.origin.as_str()), ("示例UP主", "https://b23.tv/test"));
+        assert_eq!(Path::new(&job.output_path), root.join("Bilibili/示例UP主/Example.mp4"));
+        let path = job.output_path.clone();
+        let mut renamed = example("42"); renamed.title = "改名".into();
+        prepare(&mut job, &renamed, default_format(&renamed).unwrap(), &mut data).unwrap();
+        assert_eq!(job.output_path, path);
+        assert!(default_format(&Preview { formats: vec![], ..example("42") }).is_err());
+    }
+    #[test]
+    fn video_and_cover_sit_side_by_side_with_their_own_workers() {
+        let root = std::env::temp_dir().join("framefetch-bili");
+        let (mut data, p) = (Snapshot::default(), example("42"));
+        let mut video = DownloadTask::queued("bilibili", "哔哩哔哩", p.url.clone(), p.title.clone(), &root);
+        prepare(&mut video, &p, default_format(&p).unwrap(), &mut data).unwrap();
+        let mut cover = video.sibling();
+        prepare(&mut cover, &p, Selection { kind: "cover".into(), format: None }, &mut data).unwrap();
+        assert_eq!(Path::new(&cover.output_path), root.join("Bilibili/示例UP主/Example 封面.jpg"));
+        assert_ne!(work_dir(&video).unwrap(), work_dir(&cover).unwrap());
     }
     #[test]
     fn canonical_limits_urls_and_preserves_part() {

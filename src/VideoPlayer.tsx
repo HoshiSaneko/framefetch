@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Maximize, Pause, Play, Volume2, VolumeX, ArrowUpRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, FolderOpen, Maximize, Pause, Trash2, Play, Volume2, VolumeX, ArrowUpRight } from "lucide-react";
 import { Modal } from "./Modal";
 import { api } from "./bridge";
+import { describe, displayName, errorText, kindOf } from "./media";
+import { TopicTags } from "./TopicTags";
 import type { DownloadTask } from "./types";
 
 const AUDIO_SETTINGS_KEY = "framefetch.previewAudio";
@@ -17,7 +19,6 @@ function readPreviewAudio(): PreviewAudio {
   } catch { return {volume: 1, muted: false}; }
 }
 
-export const isImage = (name: string) => /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(name);
 const time = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
 export function SeekBar({src, duration, current, disabled, onSeek}: {
   src: string; duration: number; current: number; disabled: boolean; onSeek: (value: number) => void;
@@ -56,11 +57,12 @@ export function SeekBar({src, duration, current, disabled, onSeek}: {
     </div>}
   </div>;
 }
-export function VideoPlayer({task: initialTask, galleryTasks, onClose}: {task: DownloadTask; galleryTasks?: DownloadTask[]; onClose: () => void}) {
-  const [imageIndex, setImageIndex] = useState(0);
-  const images = galleryTasks?.filter(t => isImage(t.fileName) && t.status === "completed") || [];
-  const task = images.length > 1 ? images[Math.min(imageIndex, images.length - 1)] : initialTask;
-  const image = isImage(task.fileName);
+export function VideoPlayer({task, items = [], onSelect, onClose, onReveal, onRemove}: {
+  task: DownloadTask; items?: DownloadTask[]; onSelect?: (id: string) => void; onClose: () => void; onReveal?: () => void; onRemove?: () => void;
+}) {
+  const index = items.findIndex(item => item.id === task.id);
+  const step = (by: number) => { const next = items[index + by]; if (next) onSelect?.(next.id); };
+  const image = kindOf(task.fileName) === "图片";
   const video = useRef<HTMLVideoElement>(null);
   const surface = useRef<HTMLDivElement>(null);
   const [src, setSrc] = useState("");
@@ -81,7 +83,7 @@ export function VideoPlayer({task: initialTask, galleryTasks, onClose}: {task: D
     let alive = true;
     setSrc(""); setError("");
     api.playbackPath(task.id).then(path => {if (alive) setSrc(convertFileSrc(path));})
-      .catch(e => {if (alive) setError(typeof e === "string" ? e : "无法打开视频");});
+      .catch(e => {if (alive) setError(typeof e === "string" ? e : "无法打开文件");});
     const element = video.current;
     return () => { alive = false; if (element) {element.pause(); element.removeAttribute("src"); element.load();} };
   }, [task.id]);
@@ -91,16 +93,23 @@ export function VideoPlayer({task: initialTask, galleryTasks, onClose}: {task: D
     if (el.paused) void el.play().catch(() => setError("当前视频无法播放，请尝试系统播放器。"));
     else el.pause();
   };
-  return <Modal title={task.title || task.fileName} className="video-player-modal" onClose={onClose}>
+  useEffect(() => { setPlaying(false); setDuration(0); setCurrent(0); }, [task.id]);
+  return <Modal title={displayName(task)} className={`video-player-modal ${items.length > 1 ? "viewer-many" : ""}`} onClose={onClose}>
+    <div className="viewer-bar">
+      <span>{task.source} · {describe(task)}{items.length > 1 && <span className="viewer-count">{index + 1} / {items.length}</span>}</span>{!!task.topics?.length && <TopicTags topics={task.topics}/>}
+      <button className="button quiet" onClick={() => void api.openFile(task.id).catch(e => setError(errorText(e)))}><ArrowUpRight/>用系统应用打开</button>
+      {onReveal && <button className="icon-button" aria-label="打开所在位置" title="打开所在位置" onClick={onReveal}><FolderOpen size={18}/></button>}
+      {onRemove && <button className="icon-button" aria-label="删除" title="删除" onClick={onRemove}><Trash2 size={18}/></button>}
+    </div>
     <div ref={surface} className="video-player-surface">
       <div className="video-stage">
-        {image ? (src && <img className="media-preview-image" src={src} alt={task.title || task.fileName} onError={() => setError("图片加载失败，请检查文件是否存在。")}/>) : <video ref={video} src={src || undefined} poster={task.thumbnail || undefined} autoPlay playsInline preload="metadata"
+        {image ? (src && <img className="media-preview-image" src={src} alt={displayName(task)} onError={() => setError("图片加载失败，请检查文件是否存在。")}/>) : <video ref={video} src={src || undefined} poster={task.thumbnail || undefined} autoPlay playsInline preload="metadata"
           onClick={toggle} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
           onLoadedMetadata={() => setDuration(Number.isFinite(video.current!.duration) ? video.current!.duration : 0)}
           onTimeUpdate={() => setCurrent(video.current!.currentTime)}
           onError={() => setError("当前视频无法播放，请尝试系统播放器。")} />}
-        {!src && !error && <span className="video-loading">{image ? "正在打开图片…" : "正在打开视频…"}</span>}
-        {error && <div className="video-error" role="alert"><p>{error}</p><button className="button secondary" onClick={() => void api.openFile(task.id).catch(() => setError("无法打开文件，请检查文件是否存在。"))}><ArrowUpRight size={17} />{image ? "系统应用打开" : "系统播放器打开"}</button></div>}
+        {!src && !error && <span className="video-loading">{image ? "正在打开图片…" : "正在打开…"}</span>}
+        {error && <div className="video-error" role="alert"><p>{error}</p><button className="button" onClick={() => void api.openFile(task.id).catch(() => setError("无法打开文件，请检查文件是否存在。"))}><ArrowUpRight size={17} />{image ? "系统应用打开" : "系统播放器打开"}</button></div>}
       </div>
       {!image && <div className="video-controls">
         <SeekBar src={src} duration={duration} current={current} disabled={!duration || !!error} onSeek={value => {if (video.current) video.current.currentTime = value; setCurrent(value);}} />
@@ -114,6 +123,6 @@ export function VideoPlayer({task: initialTask, galleryTasks, onClose}: {task: D
         </div>
       </div>}
     </div>
-    {images.length > 1 && <div className="modal-actions gallery-controls"><button className="button secondary" disabled={imageIndex === 0} onClick={() => setImageIndex(i=>i-1)}>上一张</button><span>{imageIndex + 1} / {images.length}</span><button className="button secondary" disabled={imageIndex >= images.length - 1} onClick={() => setImageIndex(i=>i+1)}>下一张</button></div>}
+    {items.length > 1 && <><button className="icon-button viewer-step previous" aria-label="上一个" disabled={index <= 0} onClick={() => step(-1)}><ChevronLeft size={24}/></button><button className="icon-button viewer-step next" aria-label="下一个" disabled={index >= items.length - 1} onClick={() => step(1)}><ChevronRight size={24}/></button></>}
   </Modal>;
 }

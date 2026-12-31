@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  detectPlatform,
-  platformLinkError,
-  previewPlatforms,
-} from "./platforms";
+import { detectPlatform } from "./platforms";
 describe("platform routing", () => {
   it("recognizes canonical and short links", () => {
     expect(detectPlatform("https://b23.tv/abc")?.id).toBe("bilibili");
@@ -19,19 +15,7 @@ describe("platform routing", () => {
     ])
       expect(detectPlatform(url)).toBeNull();
   });
-  it("does not turn pending platforms into Telegram authentication requests", () => {
-    expect(platformLinkError("https://b23.tv/abc")).toBeNull();
-    expect(platformLinkError("https://v.douyin.com/abc")).toBeNull();
+  it("finds the link inside shared text", () => {
     expect(detectPlatform("分享 https://v.douyin.com/abc/ 文案")?.id).toBe("douyin");
-    expect(platformLinkError("https://t.me/channel/42")).toBeNull();
-    expect(platformLinkError("https://t.me/channel")).toBeTruthy();
-  });
-  it("honors desktop capability flags", () => {
-    expect(
-      platformLinkError(
-        "https://t.me/channel/42",
-        previewPlatforms.map((p) => ({ ...p, available: false })),
-      ),
-    ).toContain("尚未接入");
   });
 });

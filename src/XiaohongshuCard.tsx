@@ -1,6 +1,6 @@
 import { PlatformNotice } from "./PlatformNotice";
 import { useEffect, useState } from "react";
-import { ArrowRight, UserRound } from "lucide-react";
+import { UserRound } from "lucide-react";
 import { createPortal } from "react-dom";
 import { api, desktop, type XiaohongshuStatus } from "./bridge";
 import { XiaohongshuQrModal } from "./XiaohongshuQrModal";
@@ -31,8 +31,8 @@ export function XiaohongshuCard({onConnectionChange}:{onConnectionChange?:(conne
     {error&&!connecting&&<PlatformNotice platform="小红书" message={error} onClose={() => setError("")}/>}
     <div className="platform-card-bottom">{connected?<>
       <span className="connected-name douyin-account" title={status?.name||"小红书账号"}>{status?.avatar&&!avatarFailed?<img className="account-avatar" src={status.avatar} referrerPolicy="no-referrer" alt="账号头像" onError={()=>setAvatarFailed(true)}/>:<span className="account-avatar account-avatar-fallback"><UserRound size={17}/></span>}<span className="account-nickname">{status?.name||"小红书账号"}</span></span>
-      <button className="text-button" disabled={busy} onClick={()=>void logout()}>{busy?"正在断开…":"断开连接"}</button>
-    </>:<button className="button secondary" disabled={busy} onClick={()=>{setError("");setConnecting(true);}}>扫码登录<ArrowRight size={15}/></button>}</div>
+      <button className="button" disabled={busy} onClick={()=>void logout()}>{busy?"正在断开…":"断开连接"}</button>
+    </>:<button className="button" disabled={busy} onClick={()=>{setError("");setConnecting(true);}}>扫码登录</button>}</div>
     {connecting&&createPortal(<XiaohongshuQrModal onClose={()=>setConnecting(false)} onConnected={s=>{setStatus(s);setAvatarFailed(false);setError("");setConnecting(false);onConnectionChange?.(true);}}/>,document.body)}
   </section>;
 }

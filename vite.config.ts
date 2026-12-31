@@ -3,6 +3,6 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   publicDir: "public-brand",
-  server: { port: 1420, strictPort: true },
+  server: { host: "127.0.0.1", port: 1600, strictPort: true },
   clearScreen: false,
 });

@@ -5,7 +5,7 @@
   "identifier": "app.framefetch.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://127.0.0.1:1420",
+    "devUrl": "http://127.0.0.1:1600",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
@@ -17,8 +17,8 @@
         "height": 820,
         "minWidth": 960,
         "minHeight": 640,
-        "backgroundColor": "#F6F8FB",
-        "decorations": true
+        "backgroundColor": "#FAF9F5",
+        "decorations": false
       }
     ],
     "security": {

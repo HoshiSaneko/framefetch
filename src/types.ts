@@ -2,7 +2,7 @@ import type { PlatformId } from "./platforms";
 export type TaskStatus =
   "queued" | "resolving" | "downloading" | "paused" | "completed" | "failed" | "canceled";
 export interface DownloadTask {
-  storage?: {base: string; workId: string; directory: string | null; ordinal?: number | null; date: string} | null;
+  storage?: {base: string; workId: string; directory: string | null} | null;
   xiaohongshu?: {kind: string; imageIndex?: number | null} | null;
   topics?: string[];
   discovery?: {kind:string;source:string;cursor:string;seen:string[];pages:number;done:boolean} | null;
@@ -29,6 +29,10 @@ export interface Settings {
   apiId: string;
   apiHash: string;
   proxyUrl: string;
+  resumeOnStart: boolean;
+  notifyFinished: boolean;
+  watchClipboard: boolean;
+  keepRunning: boolean;
 }
 export interface Account {
   connected: boolean;
@@ -36,6 +40,8 @@ export interface Account {
   username: string;
 }
 export interface Snapshot {
+  /** Number of the last change included; pushes continue from here. */
+  rev?: number;
   settings: Settings;
   account: Account;
   tasks: DownloadTask[];
@@ -63,3 +69,11 @@ export interface QrLoginResult {
   account: Account | null;
 }
 
+
+/** What happened to one added link. `duplicate`: downloaded before and the file still exists. */
+export interface AddResult {
+  url: string;
+  status: "added" | "duplicate" | "active" | "error";
+  taskId: string | null;
+  message: string | null;
+}

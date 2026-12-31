@@ -1,14 +1,9 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  type RefObject,
-} from "react";
+import { useLayoutEffect, type RefObject } from "react";
 
 export const fluentMotion = {
   press: 90,
   release: 230,
-  enter: 280,
+  enter: 190,
   exit: 150,
   ease: "cubic-bezier(.2,0,0,1)",
 };
@@ -49,120 +44,6 @@ export function tween(
     media?.removeEventListener("change", reduce);
     animation.cancel();
   };
-}
-
-export function useEntranceMotion(
-  root: RefObject<HTMLElement | null>,
-  key: string,
-) {
-  const last = useRef(key);
-  const interrupted = useRef<{ opacity: string; transform: string } | null>(
-    null,
-  );
-  useLayoutEffect(() => {
-    const element = root.current;
-    if (!element || last.current === key) return;
-    last.current = key;
-    let completed = false;
-    const start = interrupted.current ?? {
-      opacity: ".45",
-      transform: "translateY(9px)",
-    };
-    interrupted.current = null;
-    const stop = tween(
-      element,
-      [start, { opacity: "1", transform: "translateY(0px)" }],
-      fluentMotion.enter,
-      () => {
-        completed = true;
-      },
-    );
-    return () => {
-      if (!completed) {
-        const style = getComputedStyle(element);
-        interrupted.current = {
-          opacity: style.opacity,
-          transform: style.transform,
-        };
-      }
-      stop();
-    };
-  }, [root, key]);
-}
-
-export function usePressFeedback(root: RefObject<HTMLElement | null>) {
-  useEffect(() => {
-    const container = root.current;
-    if (!container) return;
-    const animations = new Map<HTMLElement, () => void>();
-    let pressed: HTMLElement | null = null;
-    const move = (button: HTMLElement, down: boolean) => {
-      if (!canAnimate(button)) {
-        button.style.transform = "";
-        return;
-      }
-      const current = getComputedStyle(button).transform;
-      animations.get(button)?.();
-      const scale = down
-        ? Math.max(0.96, 1 - 2 / button.getBoundingClientRect().width)
-        : 1;
-      animations.set(
-        button,
-        tween(
-          button,
-          [{ transform: current }, { transform: `scale(${scale})` }],
-          down ? fluentMotion.press : fluentMotion.release,
-          () => animations.delete(button),
-        ),
-      );
-      // A held press keeps its resting transform after the animation releases its fill.
-      button.style.transform = down ? `scale(${scale})` : "";
-    };
-    const down = (event: Event) => {
-      if (
-        event instanceof PointerEvent &&
-        (event.button !== 0 || !event.isPrimary)
-      )
-        return;
-      const button = (event.target as Element).closest<HTMLButtonElement>(
-        "button",
-      );
-      if (!button || button.disabled || !container.contains(button)) return;
-      if (pressed && pressed !== button) move(pressed, false);
-      pressed = button;
-      move(button, true);
-    };
-    const up = () => {
-      if (pressed) {
-        move(pressed, false);
-        pressed = null;
-      }
-    };
-    const keyDown = (event: KeyboardEvent) => {
-      if (!event.repeat && ["Enter", " "].includes(event.key)) down(event);
-    };
-    const keyUp = (event: KeyboardEvent) => {
-      if (["Enter", " "].includes(event.key)) up();
-    };
-    container.addEventListener("pointerdown", down);
-    container.addEventListener("keydown", keyDown);
-    window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", up);
-    window.addEventListener("keyup", keyUp);
-    window.addEventListener("blur", up);
-    return () => {
-      container.removeEventListener("pointerdown", down);
-      container.removeEventListener("keydown", keyDown);
-      window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", up);
-      window.removeEventListener("keyup", keyUp);
-      window.removeEventListener("blur", up);
-      for (const [button, stop] of animations) {
-        stop();
-        button.style.transform = "";
-      }
-    };
-  }, [root]);
 }
 
 /** Only an inert visual copy exits; the actual dialog and its auth effects unmount immediately. */

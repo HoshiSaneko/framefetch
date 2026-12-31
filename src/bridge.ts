@@ -1,8 +1,10 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { previewPlatforms, type PlatformInfo } from "./platforms";
+import { follow, type Delta } from "./downloads";
 import type {
+  AddResult,
+  DownloadTask,
   Snapshot,
   Settings,
   Account,
@@ -16,12 +18,16 @@ export const designPreview =
   import.meta.env.DEV &&
   !desktop &&
   new URLSearchParams(location.search).has("design-preview");
-const previewSettings: Settings = {
+export const defaultSettings: Settings = {
   downloadDir: "",
   concurrency: 4,
   apiId: "",
   apiHash: "",
   proxyUrl: "",
+  resumeOnStart: true,
+  notifyFinished: true,
+  watchClipboard: true,
+  keepRunning: true,
 };
 async function call<T>(
   command: string,
@@ -31,6 +37,13 @@ async function call<T>(
     throw new Error("当前为界面预览，请启动 FrameFetch 桌面版使用此功能。");
   return invoke<T>(command, args);
 }
+// Previews are files in the app folder; the window loads them through the asset protocol.
+const withPreview = (task: DownloadTask): DownloadTask =>
+  task.thumbnail && !/^(https?|data):/.test(task.thumbnail) ? { ...task, thumbnail: convertFileSrc(task.thumbnail) } : task;
+const loadSnapshot = async (): Promise<Snapshot> => {
+  const data = await call<Snapshot>("snapshot");
+  return { ...data, tasks: data.tasks.map(withPreview) };
+};
 export interface XiaohongshuPreview extends BilibiliPreview {images:string[]; topics?:string[]}
 export interface XiaohongshuSelection {kind:"video"|"cover"|"audio"|"images";format:string|null}
 export interface XiaohongshuStatus {sessionPresent:boolean;name:string|null;avatar:string|null}
@@ -38,7 +51,7 @@ export interface BilibiliPreview {url: string; title: string; thumbnail: string 
 export interface BilibiliSelection {kind: "video" | "cover" | "audio"; format: string | null}
 export const api = {
   xiaohongshuPreview:(url:string)=>call<XiaohongshuPreview>("xiaohongshu_preview",{url}),
-  enqueueXiaohongshu:(url:string,selection:XiaohongshuSelection,images:number[])=>call<void>("enqueue_xiaohongshu",{url,selection,images}),
+  enqueueXiaohongshu:(url:string,selection:XiaohongshuSelection,images:number[],force=false)=>call<AddResult>("enqueue_xiaohongshu",{url,selection,images,force}),
   xiaohongshuQrStart:()=>call<string>("xiaohongshu_qr_start"),
   xiaohongshuQrPoll:(attemptId:string)=>call<{loggedIn:boolean;image:string|null;profile:XiaohongshuStatus|null}>("xiaohongshu_qr_poll",{attemptId}),
   xiaohongshuQrCancel:(attemptId:string)=>call<void>("xiaohongshu_qr_cancel",{attemptId}),
@@ -47,7 +60,7 @@ export const api = {
   xiaohongshuFinish:()=>call<void>("xiaohongshu_login_finish"),
   xiaohongshuLogout:()=>call<void>("xiaohongshu_logout"),
   bilibiliPreview: (url:string) => call<BilibiliPreview>("bilibili_preview",{url}),
-  enqueueBilibili: (url:string,selection:BilibiliSelection,includeCover=false) => call<void>("enqueue_bilibili",{url,selection,includeCover}),
+  enqueueBilibili: (url:string,selection:BilibiliSelection,includeCover=false,force=false) => call<AddResult>("enqueue_bilibili",{url,selection,includeCover,force}),
   bilibiliProfile: () => call<{name:string; avatar:string|null}>("bilibili_profile"),
   bilibiliQrStart: () => call<string>("bilibili_qr_start"),
   bilibiliQrPoll: (attemptId:string) => call<{loggedIn:boolean; image:string|null}>("bilibili_qr_poll",{attemptId}),
@@ -68,17 +81,13 @@ export const api = {
   douyinFinish: () => call<void>("douyin_login_finish"),
   douyinLogout: () => call<void>("douyin_logout"),
   playbackPath: (id: string) => call<string>("playback_path", { id }),
-  platforms: () =>
-    desktop
-      ? call<PlatformInfo[]>("list_platforms")
-      : Promise.resolve(previewPlatforms),
-  remove: (id: string, deleteFiles = false) => call<void>("remove_download", { id, deleteFiles }),
+  remove: (ids: string[], deleteFiles = false) => call<void>("remove_downloads", { ids, deleteFiles }),
   openFile: (id: string) => call<void>("open_download", { id }),
   snapshot: async (): Promise<Snapshot> =>
     desktop
-      ? call("snapshot")
+      ? loadSnapshot()
       : Promise.resolve({
-          settings: previewSettings,
+          settings: defaultSettings,
           tasks: designPreview
             ? (await import("./designFixture")).designFixture().tasks
             : [],
@@ -100,14 +109,12 @@ export const api = {
     desktop ? call<void>("cancel_qr_login", { attemptId }) : Promise.resolve(),
   logout: () => call<void>("logout"),
   preview: (url: string) => call<MediaPreview>("preview_link", { url }),
-  enqueue: (url: string, downloadDir?: string, batch?: {id:string;title:string}) =>
-    call<void>("enqueue_download", { url, downloadDir, batch }),
-  control: (id: string, action: string) =>
-    call<void>("control_download", { id, action }),
-  thumbnail: (id: string) =>
-    desktop
-      ? call<string | null>("file_thumbnail", { id })
-      : Promise.resolve(null),
+  /** Add links from any mix of platforms. `force` downloads again even if the file exists. */
+  enqueue: (urls: string[], force = false) => call<AddResult[]>("enqueue_links", { urls, force }),
+  control: (ids: string[], action: string) => call<void>("control_downloads", { ids, action }),
+  openLogs: () => call<void>("open_logs"),
+  /** Links in the clipboard that are not in the list yet. */
+  clipboardLinks: () => call<string[]>("clipboard_links"),
   reveal: (id: string) => call<void>("reveal_download", { id }),
   openFolder: () => call<void>("open_download_folder"),
   pickFolder: async () => {
@@ -119,8 +126,17 @@ export const api = {
     });
     return typeof result === "string" ? result : null;
   },
-  subscribe: async (onChange: () => void) =>
-    desktop ? listen("state-changed", onChange) : () => {},
+  /** Current state now and after every change. */
+  watch: async (onData: (data: Snapshot) => void, onError: (error: unknown) => void) => {
+    if (!desktop) { try { onData(await api.snapshot()); } catch (error) { onError(error); } return () => {}; }
+    return follow(
+      loadSnapshot,
+      onDelta => listen<Delta>("state-delta", ({ payload }) =>
+        onDelta(payload.upserts ? { ...payload, upserts: payload.upserts.map(withPreview) } : payload)),
+      onData,
+      onError,
+    );
+  },
 };
 
 export interface DouyinItem { count?: number | null; id: string; title: string; author: string; cover: string | null; url: string; images: number; }

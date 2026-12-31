@@ -39,6 +39,6 @@ export function XiaohongshuQrModal({onClose, onConnected}: {onClose: () => void;
     <div className="douyin-qr-box">{image ? <img src={image} alt="小红书登录二维码"/> : <LoaderCircle className="spin" size={32}/>}</div>
     <p className="douyin-qr-caption">使用小红书 App 扫码，并在手机上确认</p>
     {error && <p className="inline-error" role="alert">{error}</p>}
-    <div className="modal-actions"><button className="button secondary" onClick={() => setRevision(v => v + 1)}><RefreshCw size={16}/>刷新二维码</button></div>
+    <div className="modal-actions"><button className="button" onClick={() => setRevision(v => v + 1)}><RefreshCw size={16}/>刷新二维码</button></div>
   </Modal>;
 }

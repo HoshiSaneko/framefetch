@@ -7,8 +7,11 @@ mod bilibili;
 mod bilibili_download;
 mod removal;
 mod download;
-mod work_files;
 mod storage_layout;
+mod store;
+mod changes;
+mod logging;
+mod system;
 mod douyin;
 mod douyin_download;
 mod douyin_batch;
@@ -28,30 +31,36 @@ pub fn run() {
         .manage(bilibili::LoginGate::default())
         .manage(xiaohongshu::LoginGate::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            system::show_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             bilibili::clean_stale_exports(app.handle()).map_err(std::io::Error::other)?;
             let root = app.path().app_data_dir()?;
-            #[cfg(target_os = "macos")]
+            logging::init(&root);
+            logging::write(format!("[app] started {}{}", env!("CARGO_PKG_VERSION"), if cfg!(debug_assertions) { " (debug build)" } else { "" }));
             let downloads = app.path().download_dir()?.join("FrameFetch");
-            #[cfg(not(target_os = "macos"))]
-            let executable = std::env::current_exe()?;
-            #[cfg(not(target_os = "macos"))]
-            let downloads = executable
-                .parent()
-                .ok_or_else(|| std::io::Error::other("无法确定程序所在目录"))?
-                .join("downloads");
-            let engine = engine::Engine::load(root, downloads).map_err(std::io::Error::other)?;
+            let engine = tauri::async_runtime::block_on(engine::Engine::load(root, downloads)).map_err(std::io::Error::other)?;
+            std::fs::create_dir_all(engine.thumbs())?;
+            app.asset_protocol_scope().allow_directory(engine.thumbs(), false)?;
             app.manage(engine::Shared(engine.clone()));
             engine.start_scheduler(app.handle().clone());
+            if let Err(error) = system::create_tray(app.handle()) { logging::write(format!("[tray] {error}")); }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            let tauri::WindowEvent::CloseRequested { api, .. } = event else { return };
+            if window.label() != "main" { return; }
+            let app = window.app_handle();
+            let engine = app.state::<engine::Shared>().0.clone();
+            // Without a tray icon there would be no way back to a hidden window.
+            let keep = app.tray_by_id("main").is_some()
+                && tauri::async_runtime::block_on(async { engine.data.lock().await.settings.keep_running });
+            if keep {
+                api.prevent_close();
+                let _ = window.hide();
+            } else { app.exit(0); }
         })
         .invoke_handler(tauri::generate_handler![
             xiaohongshu::xiaohongshu_qr_start,
@@ -85,14 +94,11 @@ pub fn run() {
             douyin::douyin_logout,
             commands::snapshot,
             commands::telegram_avatar,
-            commands::list_platforms,
-            commands::probe_telegram,
-            commands::remove_download,
+            commands::remove_downloads,
             commands::open_download,
             commands::playback_path,
-            commands::download_path_exists,
             commands::open_external_link,
-            commands::file_thumbnail,
+            commands::clipboard_links,
             commands::restore_session,
             commands::save_settings,
             commands::send_code,
@@ -103,12 +109,17 @@ pub fn run() {
             qr_login::cancel_qr_login,
             commands::logout,
             commands::preview_link,
-            commands::enqueue_download,
-            commands::control_download,
+            commands::enqueue_links,
+            commands::control_downloads,
             commands::reveal_download,
-            commands::open_download_folder
+            commands::open_download_folder,
+            commands::open_logs
         ])
-        .run(tauri::generate_context!())
-        .expect("Unable to start FrameFetch");
+        .build(tauri::generate_context!())
+        .expect("Unable to start FrameFetch")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event { system::show_window(_app); }
+        });
 }
 

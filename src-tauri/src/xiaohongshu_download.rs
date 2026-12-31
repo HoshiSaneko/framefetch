@@ -1,7 +1,8 @@
 use crate::media_tools::tool;
 use crate::{
-    engine::{output_name, Engine, Shared},
-    models::{now, DownloadTask, Status},
+    engine::{Engine, Shared},
+    models::{link_key, AddResult, DownloadTask, Snapshot, Status},
+    storage_layout::{self, readable_title, titled, Placement},
     xiaohongshu,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,8 @@ pub struct Format {
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     pub author: Option<String>,
+    #[serde(skip)]
+    pub author_id: String,
     pub topics: Vec<String>,
     pub url: String,
     pub title: String,
@@ -310,6 +313,7 @@ fn note_metadata(state: &Value, url: String) -> Result<Preview, String> {
         author: ["nickname", "nickName"].iter()
             .filter_map(|key| note["user"][*key].as_str()).map(str::trim)
             .find(|name| !name.is_empty()).map(str::to_owned),
+        author_id: ["userId", "user_id"].iter().find_map(|key| note["user"][*key].as_str()).unwrap_or("").to_owned(),
         topics: note_topics(note),
         url,
         title,
@@ -416,32 +420,29 @@ fn expand_selection(p: &Preview, s: &Selection) -> Result<Vec<Selection>, String
     };
     Ok(vec![selection])
 }
-fn same_selection(t: &DownloadTask, url: &str, s: &Selection) -> bool {
-    t.platform == "xiaohongshu"
-        && t.url == url
-        && t.xiaohongshu.as_ref() == Some(s)
-        && t.status != Status::Canceled
-}
-fn prepare_job(job: &mut DownloadTask, p: &Preview, s: Selection, folder: &Path) -> Result<(), String> {
-    let keep_path = job.xiaohongshu.as_ref() == Some(&s) && !job.output_path.is_empty() && !job.output_path.ends_with("pending");
-    let suffix = match s.kind.as_str() {
-        "cover" => "封面.jpg".into(),
-        "audio" => "音频.m4a".into(),
-        "image" => format!("图片-{:02}.jpg", s.image_index.unwrap_or(0) + 1),
-        _ => "视频.mp4".into(),
-    };
-    job.title = p.title.clone();
+/// Apply resolved metadata and decide the final path once.
+fn prepare_job(job: &mut DownloadTask, p: &Preview, s: Selection, data: &mut Snapshot) -> Result<(), String> {
+    let gallery = s.kind == "image" && p.images.len() > 1;
+    let number = s.image_index.unwrap_or(0) + 1;
+    let title = readable_title(&p.title).unwrap_or_else(|| "小红书作品".into());
+    job.title = if gallery { format!("{} · {number}", p.title) } else { p.title.clone() };
     job.topics = p.topics.clone();
     if let Some(author) = &p.author { job.source = author.clone(); }
     job.url = p.url.clone();
-    if !keep_path {
-        if job.storage.is_some() {
-            let name = if s.kind == "image" { crate::storage_layout::media_name("image", s.image_index, "jpg") } else { suffix };
-            crate::storage_layout::resolve(job, &p.title, &name)?;
-        } else {
-            job.file_name = crate::links::safe_file_name(&format!("{}-{suffix}", p.title));
-            job.output_path = folder.join(output_name(&job.id, &job.file_name)).to_string_lossy().into_owned();
-        }
+    if storage_layout::is_pending(job) {
+        let name = match s.kind.as_str() {
+            "image" if gallery => format!("{number:02}.jpg"),
+            "image" => titled(&title, "小红书作品", "", "jpg"),
+            "cover" => titled(&title, "小红书作品", " 封面", "jpg"),
+            "audio" => titled(&title, "小红书作品", "", "m4a"),
+            _ => titled(&title, "小红书作品", "", "mp4"),
+        };
+        storage_layout::place(job, &mut data.folders, &data.tasks, Placement {
+            source_key: &p.author_id,
+            source_name: p.author.as_deref().unwrap_or("未知作者"),
+            work_folder: gallery.then_some(title.as_str()),
+            file_name: &name,
+        })?;
     }
     job.thumbnail = if s.kind == "image" {
         s.image_index.and_then(|i| p.images.get(i)).cloned()
@@ -459,7 +460,8 @@ pub async fn enqueue_xiaohongshu(
     url: String,
     selection: Selection,
     images: Option<Vec<usize>>,
-) -> Result<(), String> {
+    force: Option<bool>,
+) -> Result<AddResult, String> {
     xiaohongshu::main_only(&window)?;
     let p = preview(&app, &url).await?;
     let selections = if selection.kind == "images" {
@@ -491,46 +493,33 @@ pub async fn enqueue_xiaohongshu(
     if !folder.is_absolute() {
         return Err("下载目录必须为绝对路径".into());
     }
-    let mut added = 0;
-    let mut group_layout: Option<crate::storage_layout::StorageLayout> = None;
+    let mut added: Vec<DownloadTask> = vec![];
+    let mut skipped = None;
     for s in selections {
-        if data.tasks.iter().any(|t| same_selection(t, &p.url, &s)) {
-            continue;
+        if !force.unwrap_or(false) {
+            if let Some(found) = data.existing(|t| link_key(&t.url) == link_key(&p.url) && t.xiaohongshu.as_ref() == Some(&s)) {
+                skipped = Some(found);
+                continue;
+            }
         }
-        let mut job = DownloadTask { topics: vec![], storage: None,
-            xiaohongshu: None,
-            bilibili: None,
-            discovery: None,
-            batch: None,
-            id: uuid::Uuid::new_v4().to_string(),
-            platform: "xiaohongshu".into(),
-            url: p.url.clone(),
-            title: p.title.clone(),
-            file_name: String::new(),
-            thumbnail: None,
-            total_bytes: 0,
-            downloaded_bytes: 0,
-            speed: 0,
-            status: Status::Queued,
-            output_path: String::new(),
-            created_at: now(),
-            updated_at: now(),
-            error: None,
-            source: "小红书".into(),
-            media_id: 0,
+        let mut job = match added.first() {
+            Some(first) => first.sibling(),
+            None => {
+                let mut job = DownloadTask::queued("xiaohongshu", "小红书", p.url.clone(), p.title.clone(), &folder);
+                job.origin = canonical(&url)?;
+                job
+            }
         };
-        crate::storage_layout::initialize(&mut job, &folder, &data.tasks);
-        if let Some(layout) = &group_layout { job.storage = Some(layout.clone()); }
-        prepare_job(&mut job, &p, s, &folder)?;
-        group_layout = job.storage.clone();
-        data.tasks.insert(0, job);
-        added += 1;
+        prepare_job(&mut job, &p, s, &mut data)?;
+        added.push(job);
     }
-    if added == 0 {
-        return Err("所选内容已在下载列表中，请继续或重试原任务".into());
+    if added.is_empty() {
+        return match skipped { Some(found) => Ok(AddResult::existing(&url, found)), None => Err("没有可下载的内容".into()) };
     }
+    data.tasks.splice(0..0, added);
     drop(data);
-    state.0.persist(&app).await
+    state.0.persist(&app).await?;
+    Ok(AddResult::added(&url))
 }
 fn command(app: &AppHandle) -> Result<Command, String> {
     let mut c = Command::new(tool(app, "yt-dlp")?);
@@ -645,37 +634,25 @@ pub async fn transfer(
         .unwrap_or_else(default_selection);
     let selections = expand_selection(&p, &selection)?;
     let first = selections.first().ok_or("没有可下载的内容")?.clone();
-    let folder = Path::new(&job.output_path).parent().ok_or("下载目录无效")?;
-    prepare_job(&mut prepared, &p, first, folder)?;
     {
         let mut data = engine.data.lock().await;
         if control.load(Ordering::SeqCst) != 0 {
             return Ok(());
         }
-        let task = data
-            .tasks
-            .iter_mut()
-            .find(|t| t.id == job.id)
-            .ok_or("任务已移除")?;
-        *task = prepared.clone();
+        prepare_job(&mut prepared, &p, first, &mut data)?;
+        *data.tasks.iter_mut().find(|t| t.id == job.id).ok_or("任务已移除")? = prepared.clone();
+        let work = |t: &DownloadTask| t.storage.as_ref().map(|s| s.work_id.clone());
+        let mut children = vec![];
         for selected in selections.into_iter().skip(1) {
-            if data
-                .tasks
-                .iter()
-                .any(|t| same_selection(t, &p.url, &selected))
-            {
+            // Pictures added before an interruption are already in the list.
+            if data.tasks.iter().any(|t| work(t) == work(&prepared) && t.xiaohongshu.as_ref() == Some(&selected)) {
                 continue;
             }
-            let mut child = prepared.clone();
-            child.id = uuid::Uuid::new_v4().to_string();
-            child.status = Status::Queued;
-            child.output_path.clear();
-            child.downloaded_bytes = 0;
-            child.total_bytes = 0;
-            child.speed = 0;
-            prepare_job(&mut child, &p, selected, folder)?;
-            data.tasks.push(child);
+            let mut child = prepared.sibling();
+            prepare_job(&mut child, &p, selected, &mut data)?;
+            children.push(child);
         }
+        data.insert_after(&job.id, children);
     }
     engine.persist(app).await?;
     let job = &prepared;
@@ -779,47 +756,18 @@ pub async fn transfer(
         return Ok(());
     }
     if !status.success() {
+        crate::logging::write(format!("[xiaohongshu] yt-dlp: {}", error.trim()));
         return Err(friendly_error(&error));
     }
     let path = finished.ok_or("下载组件未返回完成文件")?;
     if path.parent() != Some(dir.as_path()) || !path.is_file() {
         return Err("下载文件路径无效".into());
     }
-    commit(engine, job, &path, control, app).await?;
+    engine.finish(&job.id, &path, control).await?;
     if control.load(Ordering::SeqCst) != 0 {
         return Ok(());
     }
     cleanup(job)?;
-    Ok(())
-}
-async fn commit(
-    engine: &Engine,
-    job: &DownloadTask,
-    path: &Path,
-    control: &AtomicU8,
-    app: &AppHandle,
-) -> Result<(), String> {
-    if control.load(Ordering::SeqCst) != 0 {
-        return Ok(());
-    }
-    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if size == 0 {
-        return Err("下载文件为空".into());
-    }
-    crate::work_files::stage_file(path, Path::new(&job.output_path))?;
-    if let Some(t) = engine
-        .data
-        .lock()
-        .await
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == job.id)
-    {
-        t.total_bytes = size;
-        t.downloaded_bytes = size;
-        t.speed = 0;
-    }
-    engine.emit(app);
     Ok(())
 }
 async fn cover(
@@ -853,21 +801,15 @@ async fn cover(
         "image/webp" => "webp",
         _ => return Err("封面返回了不支持的图片格式".into()),
     };
-    let mut prepared = job.clone();
     let output = Path::new(&job.output_path).with_extension(ext);
-    prepared.output_path = output.to_string_lossy().into_owned();
-    prepared.file_name = Path::new(&job.file_name)
-        .with_extension(ext)
-        .to_string_lossy()
-        .into_owned();
     {
         let mut data = engine.data.lock().await;
         if let Some(t) = data.tasks.iter_mut().find(|t| t.id == job.id) {
             if control.load(Ordering::SeqCst) != 0 {
                 return Ok(());
             }
-            t.output_path = prepared.output_path.clone();
-            t.file_name = prepared.file_name.clone();
+            t.output_path = output.to_string_lossy().into_owned();
+            t.file_name = output.file_name().unwrap_or_default().to_string_lossy().into_owned();
             t.status = Status::Downloading;
             t.total_bytes = response.content_length().unwrap_or(0);
         }
@@ -892,7 +834,8 @@ async fn cover(
     }
     f.sync_all().await.map_err(|e| e.to_string())?;
     drop(f);
-    commit(engine, &prepared, &path, control, app).await?;
+    engine.finish(&job.id, &path, control).await?;
+    if control.load(Ordering::SeqCst) != 0 { return Ok(()); }
     cleanup(job)
 }
 async fn wait_stopped(control: &AtomicU8) {
@@ -957,24 +900,18 @@ mod tests {
         let selections = expand_selection(&p, &default_selection()).unwrap();
         assert_eq!(selections.len(), 2);
         assert_eq!(selections[1].image_index, Some(1));
-        let mut job: DownloadTask = serde_json::from_value(serde_json::json!({
-            "id":uuid::Uuid::new_v4().to_string(),"platform":"xiaohongshu","url":note_url(),"title":"pending","fileName":"pending",
-            "totalBytes":0,"downloadedBytes":0,"speed":0,"status":"queued","outputPath":"pending","createdAt":1,"error":null,"source":"小红书"
-        })).unwrap();
-        let root = std::env::temp_dir();
-        crate::storage_layout::initialize(&mut job, &root, &[]);
-        prepare_job(&mut job, &p, selections[0].clone(), &root).unwrap();
-        let mut child = job.clone(); child.id = uuid::Uuid::new_v4().to_string(); child.output_path.clear();
-        prepare_job(&mut child, &p, selections[1].clone(), &root).unwrap();
-        assert_eq!(job.file_name, "图片_001.jpg");
-        assert_eq!(child.file_name, "图片_002.jpg");
-        assert_eq!(Path::new(&job.output_path).parent(), Path::new(&child.output_path).parent());
-        // Older resolved jobs keep even their custom filename when re-parsed.
-        job.storage = None;
-        job.output_path = root.join("legacy-original.jpg").to_string_lossy().into_owned();
-        let original = job.output_path.clone();
-        prepare_job(&mut job, &p, selections[0].clone(), &root).unwrap();
-        assert_eq!(job.output_path, original);
+        let root = std::env::temp_dir().join("framefetch-xhs");
+        let mut data = Snapshot::default();
+        let mut job = DownloadTask::queued("xiaohongshu", "小红书", note_url(), "待解析".into(), &root);
+        prepare_job(&mut job, &p, selections[0].clone(), &mut data).unwrap();
+        let mut child = job.sibling();
+        prepare_job(&mut child, &p, selections[1].clone(), &mut data).unwrap();
+        assert_eq!(Path::new(&job.output_path), root.join("小红书/未知作者/头像/01.jpg"));
+        assert_eq!(Path::new(&child.output_path), root.join("小红书/未知作者/头像/02.jpg"));
+        assert_eq!(child.title, "头像 · 2");
+        let path = job.output_path.clone();
+        prepare_job(&mut job, &p, selections[0].clone(), &mut data).unwrap();
+        assert_eq!(job.output_path, path);
         assert!(expand_selection(
             &p,
             &Selection {
@@ -1005,14 +942,11 @@ mod tests {
         assert_eq!(p.title, "手表睡眠监测");
         assert_eq!(p.author.as_deref(), Some("笔记作者"));
         assert_eq!(p.topics, vec!["苹果手表", "睡眠监测", "数码体验"]);
-        let mut job: DownloadTask = serde_json::from_value(serde_json::json!({
-            "id":uuid::Uuid::new_v4().to_string(),"platform":"xiaohongshu","url":note_url(),"title":"pending","fileName":"pending",
-            "totalBytes":0,"downloadedBytes":0,"speed":0,"status":"queued","outputPath":"pending","createdAt":1,"error":null,"source":"小红书"
-        })).unwrap();
-        assert!(job.topics.is_empty());
-        let root = std::env::temp_dir();
-        crate::storage_layout::initialize(&mut job, &root, &[]);
-        prepare_job(&mut job, &p, expand_selection(&p, &default_selection()).unwrap()[0].clone(), &root).unwrap();
+        let root = std::env::temp_dir().join("framefetch-xhs");
+        let mut job = DownloadTask::queued("xiaohongshu", "小红书", note_url(), "待解析".into(), &root);
+        prepare_job(&mut job, &p, expand_selection(&p, &default_selection()).unwrap()[0].clone(), &mut Snapshot::default()).unwrap();
+        // One picture needs no folder of its own.
+        assert_eq!(Path::new(&job.output_path), root.join("小红书/笔记作者/手表睡眠监测.jpg"));
         let saved: DownloadTask = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
         assert_eq!(saved.topics, p.topics);
         assert_eq!(saved.source, "笔记作者");

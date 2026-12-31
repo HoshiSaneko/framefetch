@@ -55,20 +55,10 @@ impl DownloadProvider for Telegram {
         url: &'a str,
     ) -> ProviderFuture<'a, PreparedMedia> {
         Box::pin(async move {
-            if !engine.data.lock().await.account.connected {
-                return Err("请先连接 Telegram".into());
-            }
-            let client = engine
-                .auth
-                .lock()
-                .await
-                .client
-                .clone()
-                .ok_or("Telegram 尚未连接")?;
-            let resolved =
-                tokio::time::timeout(Duration::from_secs(90), telegram::resolve(&client, url))
-                    .await
-                    .map_err(|_| "解析超时，请检查网络后重试")??;
+            let links = engine.telegram().await?;
+            let mut resolved = tokio::time::timeout(Duration::from_secs(90), links.resolve(url)).await
+                .map_err(|_| "解析超时，请检查网络后重试")??;
+            resolved.preview.thumbnail = telegram::thumbnail(&links, &resolved.media).await.and_then(|bytes| telegram::data_url(&bytes));
             Ok(PreparedMedia {
                 preview: resolved.preview,
             })
@@ -125,9 +115,6 @@ impl DownloadProvider for Xiaohongshu {
 static XIAOHONGSHU: Xiaohongshu = Xiaohongshu;
 static PROVIDERS: [&'static dyn DownloadProvider; 4] = [&TELEGRAM, &BILIBILI, &DOUYIN, &XIAOHONGSHU];
 
-pub fn catalog() -> Vec<ProviderInfo> {
-    PROVIDERS.iter().map(|p| p.info()).collect()
-}
 fn unavailable(info: &ProviderInfo) -> String {
     format!("{}下载尚未接入，暂时无法创建任务。", info.name)
 }

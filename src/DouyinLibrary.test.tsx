@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { DouyinLibrary } from "./DouyinLibrary";
+import { allAdded } from "./designFixture";
 import { api } from "./bridge";
 afterEach(() => {cleanup(); vi.restoreAllMocks();});
 const item = {id:"123", title:"作品一", author:"作者", cover:null, url:"https://www.douyin.com/video/123", images:0};
@@ -47,8 +48,7 @@ it("keeps the dialog open when creating the background task fails", async () => 
   await screen.findByText("暂无收藏夹");
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("button",{name:"查看全部收藏"})).toBeNull();
-  fireEvent.click(screen.getByRole("combobox"));
-  fireEvent.click(screen.getByRole("option",{name:"全部收藏"}));
+  fireEvent.click(screen.getByRole("combobox"));fireEvent.click(screen.getByRole("option",{name:"全部收藏"}));
   await screen.findByText("作品一");
   expect(library).toHaveBeenLastCalledWith("favorites","0",undefined);
 });
@@ -73,7 +73,7 @@ it("shows skeleton rows immediately and retains loaded works during refresh", as
 });
 it("keeps loaded works downloadable and stops a repeated pagination cursor", async () => {
   const library = vi.spyOn(api,"douyinLibrary").mockResolvedValueOnce({items:[item],cursor:"20",hasMore:true}).mockResolvedValueOnce({items:[item],cursor:"20",hasMore:true});
-  const enqueue = vi.spyOn(api,"enqueue").mockResolvedValue();
+  const enqueue = vi.spyOn(api,"enqueue").mockImplementation(allAdded);
   render(<DouyinLibrary onAdded={async()=>{}}/>);
   await screen.findByText("作品一");
   fireEvent.click(screen.getByRole("checkbox",{name:"选择 作品一"}));
@@ -83,11 +83,11 @@ it("keeps loaded works downloadable and stops a repeated pagination cursor", asy
   expect(screen.getAllByText("作品一")).toHaveLength(1);
   expect(library).toHaveBeenLastCalledWith("likes","20",undefined);
   fireEvent.click(screen.getByRole("button",{name:"下载所选"}));
-  await waitFor(()=>expect(enqueue).toHaveBeenCalledWith(item.url));
+  await waitFor(()=>expect(enqueue).toHaveBeenCalledWith([item.url]));
 });
 it("loads pages without duplicates and queues selected works", async () => {
   vi.spyOn(api, "douyinLibrary").mockResolvedValueOnce({items:[item], cursor:"20", hasMore:true}).mockResolvedValueOnce({items:[item,{...item,id:"124", title:"作品二",url:"https://www.douyin.com/video/124"}],cursor:"40",hasMore:false});
-  const enqueue=vi.spyOn(api,"enqueue").mockResolvedValue();
+  const enqueue=vi.spyOn(api,"enqueue").mockImplementation(allAdded);
   render(<DouyinLibrary onAdded={async()=>{}}/>);
   await screen.findByText("作品一");
   fireEvent.click(screen.getByRole("button",{name:"加载更多"}));
@@ -95,7 +95,7 @@ it("loads pages without duplicates and queues selected works", async () => {
   expect(screen.getAllByText("作品一")).toHaveLength(1);
   fireEvent.click(screen.getByRole("checkbox",{name:"全选已加载作品"}));
   fireEvent.click(screen.getByRole("button",{name:"下载所选"}));
-  await waitFor(()=>expect(enqueue).toHaveBeenCalledTimes(2));
+  await waitFor(()=>expect(enqueue).toHaveBeenCalledWith([item.url,"https://www.douyin.com/video/124"]));
   expect(await screen.findByRole("status")).toHaveProperty("textContent","已加入 2 项");
 });
 it("shows login errors instead of pretending a list is empty", async () => {
@@ -110,8 +110,7 @@ it("opens a collection folder and keeps failed queue selections for retry", asyn
   render(<DouyinLibrary onAdded={async()=>{}}/>);
   await screen.findByText("暂无作品");
   library.mockResolvedValueOnce({items:[{...item,id:"789",title:"旅行收藏夹",url:""}],cursor:"0",hasMore:false});
-  fireEvent.click(screen.getByRole("combobox"));
-  fireEvent.click(screen.getByRole("option",{name:"我的收藏夹"}));
+  fireEvent.click(screen.getByRole("combobox"));fireEvent.click(screen.getByRole("option",{name:"我的收藏夹"}));
   const folderButton = await screen.findByRole("button",{name:"查看收藏夹 旅行收藏夹"});
   library.mockResolvedValue({items:[item],cursor:"0",hasMore:false});
   fireEvent.click(folderButton);
@@ -120,9 +119,9 @@ it("opens a collection folder and keeps failed queue selections for retry", asyn
   const enqueue=vi.spyOn(api,"enqueue").mockRejectedValue("网络错误");
   fireEvent.click(screen.getByRole("checkbox",{name:"选择 作品一"}));
   fireEvent.click(screen.getByRole("button",{name:"下载所选"}));
-  expect(await screen.findByRole("alert")).toHaveProperty("textContent","作品一：网络错误");
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent","网络错误");
   expect((screen.getByRole("checkbox",{name:"选择 作品一"}) as HTMLInputElement).checked).toBe(true);
-  enqueue.mockResolvedValue();
+  enqueue.mockImplementation(allAdded);
   fireEvent.click(screen.getByRole("button",{name:"下载所选"}));
   await waitFor(()=>expect(screen.getByRole("status").textContent).toBe("已加入 1 项"));
 });

@@ -22,7 +22,7 @@ export function AboutModal({ onClose }: { onClose: () => void }) {
       <h3 id="about-privacy-title"><ShieldCheck size={19} />账号与隐私</h3>
       <p>登录仅用于验证平台访问权限、显示账号信息，以及读取和下载你选择的内容（包括所选收藏、合集等）。账号不会用于与这些功能无关的用途。</p>
       <p>登录会话保存在本机，访问平台时用于身份验证。本工具不会主动发布内容、发送消息、点赞或关注，也不会将登录凭据上传给项目作者。</p>
-      <p>你可以随时在「平台连接」中断开账号连接。</p>
+      <p>你可以随时在「设置」中断开账号连接。</p>
     </section>
     <dl className="about-details">
       <div><dt>当前版本</dt><dd>{appConfig.version}</dd></div>

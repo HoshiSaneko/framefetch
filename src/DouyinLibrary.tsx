@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowDownToLine, ChevronRight, Folder, Image, RefreshCw } from "lucide-react";
 import { api, type DouyinItem } from "./bridge";
-import { PlatformSelect } from "./PlatformSelect";
-import { downloadMessage } from "./douyinBulk";
+import { errorText as downloadMessage } from "./media";
+import { Select } from "./Menu";
 
 export function LibraryCover({src}: {src: string | null}) {
   const [state, setState] = useState<"loading" | "ready" | "failed">(src ? "loading" : "failed");
@@ -79,16 +79,19 @@ export function DouyinLibrary({onAdded, initialKind = "likes", onBusyChange, onQ
       setNotice("已创建下载任务");
     } catch (error) {setDownloadError(downloadMessage(error));}
     finally {setAdding(false);onBusyChange?.(false);}
-  };  const download = async () => {
+  };
+  const download = async () => {
     setAdding(true); onBusyChange?.(true); setDownloadError("");
-    let count = 0; const failed: string[] = [];
-    const selectedItems = items.filter(item => checked.includes(item.id));
-    const batch = selectedItems.length > 1 ? {id:crypto.randomUUID(),title:folder ? `${folder.title} · 所选作品` : kind === "author" ? `${selectedItems[0].author} · 所选作品` : "抖音所选作品"} : undefined;
-    for (const item of items.filter(item => checked.includes(item.id))) {
-      try {if(batch) await api.enqueue(item.url, undefined, batch); else await api.enqueue(item.url); count++; setChecked(ids => ids.filter(id => id !== item.id));}
-      catch (e) {failed.push(`${item.title}：${typeof e === "string" ? e : "加入失败"}`);}
-    }
-    setNotice(`已加入 ${count} 项`); if (failed.length) setDownloadError(failed.join("；"));
+    const selected = items.filter(item => checked.includes(item.id));
+    try {
+      const results = await api.enqueue(selected.map(item => item.url));
+      const failed = selected.flatMap((item, index) => results[index].status === "error" ? [{item, message: results[index].message}] : []);
+      const added = results.filter(result => result.status === "added").length;
+      const skipped = results.length - added - failed.length;
+      setChecked(failed.map(({item}) => item.id));
+      setNotice(`已加入 ${added} 项${skipped ? `，跳过 ${skipped} 项已有的` : ""}`);
+      if (failed.length) setDownloadError(failed.map(({item, message}) => `${item.title}：${message ?? "加入失败"}`).join("；"));
+    } catch (error) {setDownloadError(downloadMessage(error));}
     await onAdded().catch(() => setDownloadError("下载列表刷新失败，请到下载中心查看。")); setAdding(false); onBusyChange?.(false);
   };
   const folders = kind === "folders" && !folder;
@@ -109,13 +112,13 @@ export function DouyinLibrary({onAdded, initialKind = "likes", onBusyChange, onQ
   return <section className="douyin-library">
     {folder && <h3 className="library-folder-title">{folder.title}</h3>}
     <div className="douyin-library-toolbar">
-      {folder ? <button className="text-button" disabled={adding} onClick={() => setFolder(null)}><ArrowLeft size={17}/>收藏夹</button> : <PlatformSelect ariaLabel="抖音作品来源" value={kind} onChange={value => {if (!adding) setKind(value);}} options={[{value:"likes",label:"我的喜欢"},{value:"favorites",label:"全部收藏"},{value:"folders",label:"我的收藏夹"},{value:"author",label:"博主作品"}]} />}
+      {folder ? <button className="text-button" disabled={adding} onClick={() => setFolder(null)}><ArrowLeft size={17}/>收藏夹</button> : <Select label="抖音作品来源" value={kind} disabled={adding} onChange={setKind} options={[["likes", "我的喜欢"], ["favorites", "全部收藏"], ["folders", "我的收藏夹"], ["author", "博主作品"]]}/>}
       <button className="icon-button" aria-label="刷新作品" disabled={loading || adding || (kind === "author" && !author)} onClick={() => void load()}><RefreshCw className={loading ? "spin" : undefined} size={18}/></button>
       <span className="library-loaded-count">{loading ? items.length ? "正在更新…" : "正在加载…" : `已加载 ${items.length} 项`}</span>
     </div>
     {kind === "author" && <form className="library-author-form" onSubmit={event => {event.preventDefault(); if (adding || loading || !authorInput.trim()) return; if (author === authorInput.trim()) void load(); else setAuthor(authorInput.trim());}}>
       <input aria-label="博主主页链接" placeholder="粘贴博主主页链接或分享口令" value={authorInput} disabled={adding || loading} onChange={event => setAuthorInput(event.target.value)}/>
-      <button className="button secondary" disabled={adding || loading || !authorInput.trim()} type="submit">查看作品</button>
+      <button className="button" disabled={adding || loading || !authorInput.trim()} type="submit">查看作品</button>
     </form>}
     <div className="library-scroll-region" aria-label="抖音作品列表" aria-busy={loading}>
     <div className="douyin-work-list">{items.map(item => folders ? <div className={`library-folder-row ${checked.includes(item.id) ? "selected" : ""}`} key={item.id}>
@@ -132,12 +135,12 @@ export function DouyinLibrary({onAdded, initialKind = "likes", onBusyChange, onQ
     </label>)}</div>
     {loading && (!items.length || retryAppend) ? <LibrarySkeleton count={items.length ? 2 : 6}/> : !loading && !items.length && !error ? <div className="library-empty">{folders ? "暂无收藏夹" : kind === "author" && !author ? "输入博主主页链接，查看并下载作品" : "暂无作品"}</div> : null}
     <div className="library-pagination">
-      {error ? <><p role="alert">{error}</p><button className="text-button" disabled={loading || adding} onClick={() => void load(retryAppend)}>重试加载</button></> : more && !loading ? <button className="button secondary library-more" disabled={adding} onClick={() => void load(true)}>加载更多</button> : !loading && items.length > 0 ? <span>已加载全部</span> : null}
+      {error ? <><p role="alert">{error}</p><button className="text-button" disabled={loading || adding} onClick={() => void load(retryAppend)}>重试加载</button></> : more && !loading ? <button className="button library-more" disabled={adding} onClick={() => void load(true)}>加载更多</button> : !loading && items.length > 0 ? <span>已加载全部</span> : null}
     </div>
     </div>
     <div className="library-footer">
       {folders && items.length > 0 && <><label className="library-select"><input type="checkbox" aria-label="全选已加载收藏夹" disabled={adding || loading} checked={checked.length === items.length} onChange={()=>setChecked(checked.length===items.length?[]:items.map(item=>item.id))}/><span>{checked.length ? `已选 ${checked.length} 个收藏夹` : "全选收藏夹"}</span></label><button className="button primary" disabled={adding || !checked.length} onClick={()=>void downloadFolders()}><ArrowDownToLine size={17}/>{adding ? "正在创建…" : "下载所选收藏夹"}</button></>}
-      {!folders && <><label className="library-select"><input type="checkbox" aria-label="全选已加载作品" disabled={adding || !items.length} checked={items.length > 0 && checked.length === items.length} onChange={() => setChecked(checked.length === items.length ? [] : items.map(i => i.id))}/><span>{checked.length ? `已选 ${checked.length} 项` : "选择已加载"}</span></label><div className="library-download-actions"><><button className="button primary" disabled={adding || loading || (kind === "author" ? !authorInput.trim() : !items.length)} onClick={() => void downloadAll()}>{kind === "author" ? "下载博主全部作品" : "下载全部"}</button><button className="button secondary" disabled={adding || !checked.length} onClick={() => void download()}><ArrowDownToLine size={17}/>{adding ? "正在加入…" : "下载所选"}</button></></div></>}
+      {!folders && <><label className="library-select"><input type="checkbox" aria-label="全选已加载作品" disabled={adding || !items.length} checked={items.length > 0 && checked.length === items.length} onChange={() => setChecked(checked.length === items.length ? [] : items.map(i => i.id))}/><span>{checked.length ? `已选 ${checked.length} 项` : "选择已加载"}</span></label><div className="library-download-actions"><><button className={checked.length ? "button" : "button primary"} disabled={adding || loading || (kind === "author" ? !authorInput.trim() : !items.length)} onClick={() => void downloadAll()}>{kind === "author" ? "下载博主全部作品" : "下载全部"}</button><button className={checked.length ? "button primary" : "button"} disabled={adding || !checked.length} onClick={() => void download()}><ArrowDownToLine size={17}/>{adding ? "正在加入…" : "下载所选"}</button></></div></>}
 
       {downloadError && <p className="library-download-error" role="alert">{downloadError}</p>}
       {notice && <span className="library-notice" role="status">{notice}</span>}

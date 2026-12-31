@@ -1,17 +1,17 @@
 use crate::telegram;
 use futures_util::{stream::{self, BoxStream}, StreamExt};
-use grammers_client::{media::Media, Client};
-use std::{future::Future, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use grammers_client::media::Media;
+use std::{future::Future, sync::{atomic::{AtomicI32, Ordering as Order}, Arc, Mutex}, time::{Duration, Instant}};
 
 pub const CHUNK: u64 = 512 * 1024;
-// Restore the original shared-client path and eight-request window.
+// Eight blocks in flight per file.
 const WINDOW: usize = 8;
 const PART_RETRIES: usize = 2;
 
 fn transient(error: &str) -> bool {
     let lower = error.to_lowercase();
     if ["flood", "file_reference", "auth", "失效"].iter().any(|s| lower.contains(s)) { return false; }
-    ["超时", "timeout", "timed out", "connection reset", "connection closed", "broken pipe", "unexpected eof"]
+    ["超时", "网络中断", "timeout", "timed out", "connection reset", "connection closed", "broken pipe", "unexpected eof"]
         .iter().any(|s| lower.contains(s))
 }
 
@@ -25,8 +25,7 @@ where F: Fn(u64) -> Fut, Fut: Future<Output = Result<Vec<u8>, String>> {
                 if attempt == PART_RETRIES {
                     return Err(format!("分块重试耗尽（位置 {position}，已重试 {PART_RETRIES} 次）：{error}"));
                 }
-                #[cfg(debug_assertions)]
-                eprintln!("[telegram-download] offset={position} retry={} transient=true", attempt + 1);
+                crate::logging::write(format!("[telegram] block {position} retry {}: {error}", attempt + 1));
                 tokio::time::sleep(delay * (1 << attempt)).await;
             }
             Err(error) => return Err(error),
@@ -35,26 +34,34 @@ where F: Fn(u64) -> Fut, Fut: Future<Output = Result<Vec<u8>, String>> {
     unreachable!()
 }
 
-struct TransferStats { start: Instant, parts: u64, bytes: u64, elapsed_ms: u128, max_ms: u128 }
+/// What one uninterrupted stretch of a transfer looked like; written to the log when it ends.
+struct TransferStats { label: String, start: Instant, throttled: u64, parts: u64, bytes: u64, elapsed_ms: u128, max_ms: u128 }
 impl TransferStats {
-    fn new() -> Self { Self { start: Instant::now(), parts: 0, bytes: 0, elapsed_ms: 0, max_ms: 0 } }
+    fn new(label: String) -> Self {
+        Self { label, start: Instant::now(), throttled: telegram::THROTTLED_MS.load(Order::Relaxed), parts: 0, bytes: 0, elapsed_ms: 0, max_ms: 0 }
+    }
     fn received(&mut self, bytes: usize, elapsed: Duration) {
         self.parts += 1; self.bytes += bytes as u64;
         self.elapsed_ms += elapsed.as_millis(); self.max_ms = self.max_ms.max(elapsed.as_millis());
-        #[cfg(debug_assertions)]
-        if self.parts == 1 || self.parts % 16 == 0 {
-            eprintln!("[telegram-download] parts={} received_bytes={} average_KiB_s={:.1} average_part_ms={} max_part_ms={} window={WINDOW}",
-                self.parts, self.bytes, self.bytes as f64 / 1024.0 / self.start.elapsed().as_secs_f64().max(0.001),
-                self.elapsed_ms / self.parts as u128, self.max_ms);
-        }
+    }
+}
+impl Drop for TransferStats {
+    fn drop(&mut self) {
+        if self.parts == 0 || self.label.is_empty() { return; }
+        let seconds = self.start.elapsed().as_secs_f64().max(0.001);
+        crate::logging::write(format!("[telegram] {} {:.1} MB in {seconds:.1} s = {:.2} MB/s; block average {} ms, slowest {} ms; {WINDOW} in flight; rate-limit waits {} ms{}",
+            self.label, self.bytes as f64 / 1048576.0, self.bytes as f64 / 1048576.0 / seconds,
+            self.elapsed_ms / self.parts as u128, self.max_ms,
+            telegram::THROTTLED_MS.load(Order::Relaxed) - self.throttled,
+            if cfg!(debug_assertions) { "; debug build" } else { "" }));
     }
 }
 // Buffered preserves offset order while polling up to WINDOW requests concurrently.
 // Dropping the stream cancels pending futures; no detached tasks may keep downloading.
-fn ordered_chunks<F, Fut>(offset: u64, size: u64, chunk: u64, fetch: F) -> impl futures_util::Stream<Item = Result<Vec<u8>, String>>
+fn ordered_chunks<F, Fut>(label: String, offset: u64, size: u64, chunk: u64, fetch: F) -> impl futures_util::Stream<Item = Result<Vec<u8>, String>>
 where F: Fn(u64) -> Fut, Fut: Future<Output = Result<Vec<u8>, String>> {
     let fetch = Arc::new(fetch);
-    let stats = Arc::new(Mutex::new(TransferStats::new()));
+    let stats = Arc::new(Mutex::new(TransferStats::new(label)));
     stream::iter((offset..size).step_by(chunk as usize)).map(move |position| {
         let fetch = fetch.clone();
         let stats = stats.clone();
@@ -68,26 +75,29 @@ where F: Fn(u64) -> Fut, Fut: Future<Output = Result<Vec<u8>, String>> {
     }).buffered(WINDOW)
 }
 
-pub fn download_chunks(client: Client, media: Media, offset: u64, size: u64) -> BoxStream<'static, Result<Vec<u8>, String>> {
+pub fn download_chunks(links: Arc<telegram::Links>, media: &Media, offset: u64, size: u64) -> Result<BoxStream<'static, Result<Vec<u8>, String>>, String> {
+    let (location, dc) = telegram::file_location(media).ok_or("这条消息的文件地址无效")?;
+    // Shared by every block, so a file that moved is looked up once instead of once per block.
+    let dc = Arc::new(AtomicI32::new(dc));
+    let fetch = move |position: u64| {
+        let (links, location, dc) = (links.clone(), location.clone(), dc.clone());
+        async move { links.file_block(&location, &dc, position, CHUNK as i32).await }
+    };
     if size > 0 {
-        ordered_chunks(offset, size, CHUNK, move |position| {
-            let client = client.clone();
-            let media = media.clone();
-            async move {
-                let mut iter = client.iter_download(&media)
-                    .chunk_size(CHUNK as i32).skip_chunks((position / CHUNK) as i32);
-                telegram::network(iter.next()).await?.ok_or_else(|| "文件分块意外结束".into())
-            }
-        }).boxed()
-    } else {
-        let iter = client.iter_download(&media).chunk_size(CHUNK as i32).skip_chunks((offset / CHUNK) as i32);
-        stream::try_unfold(iter, |mut iter| async move {
-            match telegram::network(iter.next()).await? {
-                Some(bytes) if !bytes.is_empty() => Ok(Some((bytes, iter))),
-                _ => Ok(None),
-            }
-        }).boxed()
+        let label = format!("DC{}", telegram::file_location(media).map_or(0, |(_, dc)| dc));
+        return Ok(ordered_chunks(label, offset, size, CHUNK, fetch).boxed());
     }
+    // Unknown size: read on until a short block marks the end.
+    Ok(stream::try_unfold(Some(offset), move |position| {
+        let block = position.map(|position| (position, fetch(position)));
+        async move {
+            let Some((position, block)) = block else { return Ok(None) };
+            let bytes = block.await?;
+            if bytes.is_empty() { return Ok(None); }
+            let next = (bytes.len() as u64 == CHUNK).then_some(position + CHUNK);
+            Ok(Some((bytes, next)))
+        }
+    }).boxed())
 }
 #[cfg(test)]
 mod tests {
@@ -96,7 +106,7 @@ mod tests {
     #[tokio::test]
     async fn transient_failure_retries_only_the_failed_offset() {
         let attempts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
-        let output = ordered_chunks(0, 3, 1, {
+        let output = ordered_chunks(String::new(), 0, 3, 1, {
             let attempts = attempts.clone();
             move |position| {
                 let count = attempts[position as usize].fetch_add(1, Ordering::SeqCst);
@@ -136,7 +146,7 @@ mod tests {
     async fn parallel_requests_remain_bounded_and_write_in_order() {
         let live = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let mut chunks = Box::pin(ordered_chunks(0, WINDOW as u64 * 2, 1, {
+        let mut chunks = Box::pin(ordered_chunks(String::new(), 0, WINDOW as u64 * 2, 1, {
             let live = live.clone(); let peak = peak.clone();
             move |position| { let live = live.clone(); let peak = peak.clone(); async move {
                 let count = live.fetch_add(1, Ordering::SeqCst) + 1;
@@ -154,13 +164,13 @@ mod tests {
     }
     #[tokio::test]
     async fn resume_and_partial_final_chunk_are_exact() {
-        let chunks = ordered_chunks(4, 11, 4, |position| async move { Ok(vec![position as u8; (11-position).min(4) as usize]) });
+        let chunks = ordered_chunks(String::new(), 4, 11, 4, |position| async move { Ok(vec![position as u8; (11-position).min(4) as usize]) });
         let output = chunks.collect::<Vec<_>>().await;
         assert_eq!(output, vec![Ok(vec![4;4]), Ok(vec![8;3])]);
     }
     #[tokio::test]
     async fn short_read_and_rpc_error_are_not_silently_committed() {
-        let mut chunks = Box::pin(ordered_chunks(0, 12, 4, |p| async move {
+        let mut chunks = Box::pin(ordered_chunks(String::new(), 0, 12, 4, |p| async move {
             if p == 4 { Ok(vec![0;2]) } else if p == 8 { Err("RPC failure".into()) } else { Ok(vec![0;4]) }
         }));
         assert!(chunks.next().await.unwrap().is_ok());
@@ -172,7 +182,7 @@ mod tests {
         struct Guard(Arc<AtomicUsize>);
         impl Drop for Guard { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
         let live = Arc::new(AtomicUsize::new(0));
-        let mut chunks = Box::pin(ordered_chunks(0, WINDOW as u64 * 2, 1, {
+        let mut chunks = Box::pin(ordered_chunks(String::new(), 0, WINDOW as u64 * 2, 1, {
             let live = live.clone();
             move |_| { let live = live.clone(); async move {
                 live.fetch_add(1, Ordering::SeqCst);

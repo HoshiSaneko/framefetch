@@ -12,17 +12,21 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
 });
 afterEach(() => {cleanup(); vi.restoreAllMocks();});
-it("browses a work's images in one player", async () => {
-  const first = {...designFixture().tasks[0],id:"one",fileName:"123-1.jpg",status:"completed" as const};
-  const second = {...first,id:"two",fileName:"123-2.jpg"};
-  const playback = vi.spyOn(api,"playbackPath").mockImplementation(async id => `${id}.jpg`);
-  render(<VideoPlayer task={first} galleryTasks={[first,second]} onClose={vi.fn()}/>);
+it("steps through the given files and offers their actions", async () => {
+  const first = {...designFixture().tasks[0],id:"one",fileName:"一.jpg",status:"completed" as const};
+  const second = {...first,id:"two",fileName:"二.jpg"};
+  vi.spyOn(api,"playbackPath").mockImplementation(async id => `${id}.jpg`);
+  const select=vi.fn(),remove=vi.fn(),props={items:[first,second],onSelect:select,onRemove:remove,onClose:vi.fn()};
+  const view=render(<VideoPlayer task={first} {...props}/>);
   await waitFor(()=>expect(screen.getByRole("img").getAttribute("src")).toContain("one.jpg"));
-  fireEvent.click(screen.getByRole("button",{name:"下一张"}));
+  expect((screen.getByRole("button",{name:"上一个"}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button",{name:"下一个"}));
+  expect(select).toHaveBeenCalledWith("two");
+  view.rerender(<VideoPlayer task={second} {...props}/>);
   await waitFor(()=>expect(screen.getByRole("img").getAttribute("src")).toContain("two.jpg"));
-  expect(playback).toHaveBeenLastCalledWith("two");
-  expect(screen.getAllByRole("dialog")).toHaveLength(1);
   expect(screen.getByText("2 / 2")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button",{name:"删除"}));
+  expect(remove).toHaveBeenCalledOnce();
 });
 it("previews a JPEG as an image without video controls", async () => {
   vi.spyOn(api, "playbackPath").mockResolvedValue("photo-8172.jpg");

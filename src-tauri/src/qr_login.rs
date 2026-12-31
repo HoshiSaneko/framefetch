@@ -219,6 +219,7 @@ pub async fn start_qr_login(
         state.0.data.lock().await.account = account.clone();
         auth.qr = None;
         state.0.emit(&app);
+        state.0.describe_telegram(app.clone());
         return Ok(QrResult {
             account: Some(account),
             ..result("connected")
@@ -228,6 +229,7 @@ pub async fn start_qr_login(
     if let Some(account) = &current.account {
         state.0.data.lock().await.account = account.clone();
         state.0.emit(&app);
+        state.0.describe_telegram(app.clone());
     }
     Ok(current)
 }
@@ -256,6 +258,7 @@ pub async fn poll_qr_login(
     if let Some(account) = &next.account {
         state.0.data.lock().await.account = account.clone();
         state.0.emit(&app);
+        state.0.describe_telegram(app.clone());
     }
     Ok(next)
 }

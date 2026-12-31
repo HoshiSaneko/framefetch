@@ -1,11 +1,11 @@
 use url::Url;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Destination {
     Public(String),
     Private(i64),
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MessageLink {
     pub destination: Destination,
     pub message_id: i32,
@@ -75,26 +75,6 @@ pub fn parse_link(input: &str) -> Result<MessageLink, String> {
     })
 }
 
-pub fn safe_file_name(input: &str) -> String {
-    let replaced: String = input
-        .chars()
-        .map(|c| {
-            if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(180)
-        .collect();
-    let trimmed = replaced.trim_matches(|c| c == '.' || c == ' ');
-    if trimmed.is_empty() {
-        "telegram-file.bin".into()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,11 +114,5 @@ mod tests {
         ] {
             assert!(parse_link(link).is_err(), "{link}");
         }
-    }
-    #[test]
-    fn filenames_cannot_escape_destination() {
-        assert_eq!(safe_file_name("../../secret.txt"), "_.._secret.txt");
-        assert_eq!(safe_file_name("  ... "), "telegram-file.bin");
-        assert!(!safe_file_name("a:b\\c/d\0").contains(['/', '\\', ':', '\0']));
     }
 }

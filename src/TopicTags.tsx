@@ -1,4 +1,3 @@
-import { topicColor } from "./xiaohongshuTopics";
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Modal } from "./Modal";
@@ -30,7 +29,7 @@ export function TopicTags({topics}: {topics: string[]}) {
     return () => { alive = false; observer?.disconnect(); };
   }, [signature]);
   if (!topics.length) return null;
-  const tag = (topic: string) => <span key={topic} className={`task-meta-chip topic-tag topic-color-${topicColor(topic)}`} title={`#${topic}`}>#{topic}</span>;
+  const tag = (topic: string) => <span key={topic} className="task-meta-chip" title={`#${topic}`}>#{topic}</span>;
   return <span className="topic-tags-inline" ref={host}>
     <span className="topic-tags-measure" ref={measure} aria-hidden="true">{topics.slice(0, 4).map(tag)}</span>
     {topics.slice(0, visible).map(tag)}

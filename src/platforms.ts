@@ -1,4 +1,3 @@
-import { telegramLinkError } from "./utils";
 export type PlatformId = "telegram" | "bilibili" | "douyin" | "xiaohongshu";
 export interface PlatformInfo {
   id: PlatformId;
@@ -58,11 +57,3 @@ export function detectPlatform(input: string, platforms = previewPlatforms) {
 export function mediaLink(input: string) {
   return (input.trim().split(/\s+/).find(s => /^https?:\/\//.test(s)) || input.trim()).replace(/[。，)）]+$/, "");
 }
-export function platformLinkError(input: string, platforms = previewPlatforms) {
-  const platform = detectPlatform(input, platforms);
-  if (!platform) return "请输入支持的平台链接，例如 https://t.me/channel/123";
-  if (!platform.available)
-    return `${platform.name}下载尚未接入，暂时无法创建任务。`;
-  return platform.id === "telegram" ? telegramLinkError(input) : null;
-}
-

@@ -20,13 +20,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
 base64 = "0.22"
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "=2.3.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "process"] }
+# Same build of SQLite that grammers-session already links.
+libsql = { version = "0.9.30", default-features = false, features = ["core"] }
 grammers-client = "0.10"
 grammers-mtsender = { version = "0.10", features = ["proxy"] }
 grammers-session = "0.10"
@@ -36,7 +38,37 @@ url = "2"
 # grammers 0.10 expects the rc0 BigUint/check API; rc1 changes both.
 glass_pumpkin = "=2.0.0-rc0"
 
+[target.'cfg(windows)'.dependencies]
+# Same version Tauri already uses; notifications and clipboard need nothing else.
+windows = { version = "0.61.3", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry"] }
+
 [profile.dev]
 debug = 0
 incremental = true
 
+# Telegram decrypts every byte in Rust. Unoptimized, one connection caps at about
+# 20 MB/s against 480 MB/s (measured), so the cipher path is optimized in development too.
+[profile.dev.package."aes"]
+opt-level = 3
+[profile.dev.package."cipher"]
+opt-level = 3
+[profile.dev.package."ctr"]
+opt-level = 3
+[profile.dev.package."inout"]
+opt-level = 3
+[profile.dev.package."hybrid-array"]
+opt-level = 3
+[profile.dev.package."sha1"]
+opt-level = 3
+[profile.dev.package."sha2@0.11.0"]
+opt-level = 3
+[profile.dev.package."digest@0.11.3"]
+opt-level = 3
+[profile.dev.package."block-buffer@0.12.1"]
+opt-level = 3
+[profile.dev.package."grammers-crypto"]
+opt-level = 3
+[profile.dev.package."grammers-mtproto"]
+opt-level = 3
+[profile.dev.package."crc32fast"]
+opt-level = 3

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, CircleAlert, Info, X } from "lucide-react";
-import "./notice.css";
 
 export type NoticeKind = "success" | "info" | "warning" | "error";
 const labels = {success: "操作成功", info: "提示", warning: "请留意", error: "操作未完成"};

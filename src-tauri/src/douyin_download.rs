@@ -1,12 +1,13 @@
 use crate::{
     douyin,
     engine::{part_path, Engine},
-    models::{now, DownloadTask, Status},
+    models::{DownloadTask, Status},
+    storage_layout::{self, readable_title, titled, Placement},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
@@ -147,6 +148,8 @@ pub struct Item {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) author: String,
+    #[serde(default)]
+    pub(crate) author_id: String,
     pub(crate) cover: Option<String>,
     pub(crate) url: String,
     pub(crate) images: usize,
@@ -228,6 +231,7 @@ fn item(value: &Value) -> Option<Item> {
             .as_str()
             .unwrap_or("抖音")
             .into(),
+        author_id: ["sec_uid", "uid"].iter().find_map(|key| value["author"][*key].as_str()).unwrap_or("").into(),
         cover: first_url(&value["video"]["cover"]).or_else(|| first_url(&value["images"][0])),
         url: format!("https://www.douyin.com/video/{id}"),
         id,
@@ -297,7 +301,7 @@ fn folder_item(value: &Value) -> Result<Item, String> {
         .or_else(|| value["collects_id"].as_f64().filter(|n| n.is_finite() && *n >= 0.0 && *n <= 9_007_199_254_740_991.0 && n.fract() == 0.0).map(|n|format!("{n:.0}")))
         .ok_or("收藏夹编号解析失败，请刷新后重试")?;
     let count=value["total_number"].as_u64().or_else(||value["total_number"].as_f64().filter(|n|n.is_finite() && *n>=0.0 && *n<=9_007_199_254_740_991.0 && n.fract()==0.0).map(|n|n as u64));
-    Ok(Item {topics:vec![],id, count, title:value["collects_name"].as_str().or_else(||value["name"].as_str()).unwrap_or("收藏夹").into(), author:String::new(),cover:None,url:String::new(),images:0})
+    Ok(Item {topics:vec![],id, count, title:value["collects_name"].as_str().or_else(||value["name"].as_str()).unwrap_or("收藏夹").into(), author:String::new(),author_id:String::new(),cover:None,url:String::new(),images:0})
 }
 fn folder_list(data: &Value) -> Result<&[Value], String> {
     let value = data.get("collects_list").or_else(|| data.get("collects")).ok_or("收藏夹响应格式已变化")?;
@@ -391,83 +395,33 @@ pub async fn transfer(
 ) -> Result<(), String> {
     let media = tokio::select! {r=resolve(app,&job.url)=>r?, _=stopped(control)=>return Ok(())};
     let mut prepared = job.clone();
-    prepared.topics = media.info.topics.clone();
-    let filename = if media.info.images > 0 {
-        format!("{}-{}.jpg", media.info.id, media.index + 1)
-    } else {
-        format!("{}.mp4", media.info.id)
-    };
-
-    prepared.title = if media.info.images > 0 {
-        format!("{} · {}", media.info.title, media.index + 1)
-    } else {
-        media.info.title.clone()
-    };
-    prepared.file_name = filename.clone();
-    prepared.source = media.info.author.clone();
-    prepared.thumbnail = media.info.cover.clone();
-    let target = if prepared.storage.is_some() {
-        if job.storage.as_ref().is_some_and(|s| s.directory.is_some()) && !job.output_path.ends_with("pending") {
-            prepared.file_name = job.file_name.clone();
-            PathBuf::from(&job.output_path)
-        } else {
-            let name = crate::storage_layout::media_name(if media.info.images > 0 { "image" } else { "video" }, (media.info.images > 0).then_some(media.index), if media.info.images > 0 { "jpg" } else { "mp4" });
-            crate::storage_layout::resolve(&mut prepared, &media.info.title, &name)?;
-            PathBuf::from(&prepared.output_path)
-        }
-    } else if !job.output_path.ends_with("pending") {
-        PathBuf::from(&job.output_path)
-    } else {
-        crate::work_files::destination(Path::new(&job.output_path), &media.info.id, (media.info.images > 0).then_some(media.index))?
-    };
-    crate::work_files::ensure_directory(&target)?;
-    prepared.output_path = target.to_string_lossy().into_owned();
-    let old_part = part_path(job);
-    let new_part = part_path(&prepared);
-    crate::work_files::stage_file(&old_part, &new_part)?;
-    prepared.status = Status::Downloading;
+    apply(&mut prepared, &media.info, media.index);
     {
         let mut data = engine.data.lock().await;
         if control.load(Ordering::SeqCst) != 0 {
             return Ok(());
         }
-        if let Some(task) = data.tasks.iter_mut().find(|t| t.id == job.id) {
-            *task = prepared.clone();
-        }
+        let data = &mut *data;
+        assign_path(&mut prepared, &media.info, media.index, data)?;
+        prepared.status = Status::Downloading;
+        *data.tasks.iter_mut().find(|t| t.id == job.id).ok_or("下载任务已移除")? = prepared.clone();
         if media.index == 0 && media.sources.len() > 1 {
+            let work = |t: &DownloadTask| t.storage.as_ref().map(|s| s.work_id.clone());
+            let mut children = vec![];
             for index in 1..media.sources.len() {
-                let url = format!("{}?image={index}", media.info.url);
-                if data
-                    .tasks
-                    .iter()
-                    .any(|t| t.url == url && t.status != Status::Canceled)
-                {
-                    continue;
-                }
-                let mut child = prepared.clone();
-                child.id = uuid::Uuid::new_v4().to_string();
-                child.url = url;
-                child.status = Status::Queued;
-                child.title = format!("{} · {}", media.info.title, index + 1);
-                child.file_name = format!("{}-{}.jpg", media.info.id, index + 1);
-                if child.storage.is_some() {
-                    crate::storage_layout::resolve(&mut child, &media.info.title, &crate::storage_layout::media_name("image", Some(index), "jpg"))?;
-                } else {
-                    child.output_path = crate::work_files::destination(&target, &media.info.id, Some(index))?.to_string_lossy().into_owned();
-                }
-                child.downloaded_bytes = 0;
-                child.total_bytes = 0;
-                child.speed = 0;
-                data.tasks.push(child);
+                let mut child = prepared.sibling();
+                apply(&mut child, &media.info, index);
+                // Pictures added before an interruption are already in the list.
+                if data.tasks.iter().any(|t| work(t) == work(&prepared) && t.url == child.url) { continue; }
+                assign_path(&mut child, &media.info, index, data)?;
+                children.push(child);
             }
+            data.insert_after(&job.id, children);
         }
     }
     engine.persist(app).await?;
-    if old_part != new_part {let _ = tokio::fs::remove_file(&old_part).await;}
-    let output = Path::new(&prepared.output_path);
-    if output.exists() {
-        return Err("目标文件已存在，停止下载以避免覆盖".into());
-    }
+    let directory = Path::new(&prepared.output_path).parent().ok_or("保存路径无效")?;
+    tokio::fs::create_dir_all(directory).await.map_err(|e| format!("无法创建下载目录：{e}"))?;
 
     let part = part_path(&prepared);
     let mut offset = tokio::fs::metadata(&part)
@@ -553,20 +507,25 @@ pub async fn transfer(
     }
     file.sync_all().await.map_err(|e| e.to_string())?;
     drop(file);
-    let mut data = engine.data.lock().await;
-    if control.load(Ordering::SeqCst) != 0 {
-        return Ok(());
-    }
-    crate::work_files::stage_file(&part, output)?;
-    let _ = tokio::fs::remove_file(&part).await;
-    if let Some(t) = data.tasks.iter_mut().find(|t| t.id == job.id) {
-        t.total_bytes = offset;
-        t.downloaded_bytes = offset;
-        t.speed = 0;
-        t.status = Status::Completed;
-        t.updated_at = now();
-    }
-    Ok(())
+    engine.finish(&job.id, &part, control).await
+}
+
+fn apply(job: &mut DownloadTask, info: &Item, index: usize) {
+    job.topics = info.topics.clone();
+    job.title = if info.images > 1 { format!("{} · {}", info.title, index + 1) } else { info.title.clone() };
+    job.url = if index > 0 { format!("{}?image={index}", info.url) } else { info.url.clone() };
+    job.source = info.author.clone();
+    job.thumbnail = info.cover.clone();
+}
+
+fn assign_path(job: &mut DownloadTask, info: &Item, index: usize, data: &mut crate::models::Snapshot) -> Result<(), String> {
+    if !storage_layout::is_pending(job) { return Ok(()); }
+    let title = readable_title(&info.title).unwrap_or_else(|| "抖音作品".into());
+    let gallery = info.images > 1;
+    let name = if gallery { format!("{:02}.jpg", index + 1) } else { titled(&title, "抖音作品", "", if info.images > 0 { "jpg" } else { "mp4" }) };
+    storage_layout::place(job, &mut data.folders, &data.tasks, Placement {
+        source_key: &info.author_id, source_name: &info.author, work_folder: gallery.then_some(title.as_str()), file_name: &name,
+    })
 }
 fn parse_range(value: &str) -> Result<(u64, u64), String> {
     let (range, total) = value

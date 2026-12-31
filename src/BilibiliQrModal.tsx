@@ -39,6 +39,6 @@ export function BilibiliQrModal({onClose, onConnected}: {onClose: () => void; on
     <div className="douyin-qr-box">{image ? <img src={image} alt="哔哩哔哩登录二维码"/> : <LoaderCircle className="spin" size={32}/>}</div>
     <p className="douyin-qr-caption">使用哔哩哔哩 App 扫码，并在手机上确认</p>
     {error && <p className="inline-error" role="alert">{error}</p>}
-    <div className="modal-actions"><button className="text-button" onClick={() => void api.bilibiliOpen().catch(() => setError("官网登录窗口打开失败。"))}>打开官网验证</button><button className="button secondary" onClick={() => setRevision(v => v + 1)}><RefreshCw size={16}/>刷新二维码</button></div>
+    <div className="modal-actions"><button className="text-button" onClick={() => void api.bilibiliOpen().catch(() => setError("官网登录窗口打开失败。"))}>打开官网验证</button><button className="button" onClick={() => setRevision(v => v + 1)}><RefreshCw size={16}/>刷新二维码</button></div>
   </Modal>;
 }

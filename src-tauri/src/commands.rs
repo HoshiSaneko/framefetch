@@ -1,10 +1,10 @@
 use crate::{
-    engine::{output_name, part_path, Shared},
+    engine::{discard_partial, Shared},
     models::*,
     telegram,
 };
 use grammers_client::SignInError;
-use std::{path::Path, sync::atomic::Ordering, time::Duration};
+use std::{collections::HashSet, path::Path, sync::atomic::Ordering, time::Duration};
 use tauri::{AppHandle, State, Manager};
 
 #[tauri::command]
@@ -22,46 +22,47 @@ use tauri_plugin_opener::OpenerExt;
 #[tauri::command]
 pub async fn telegram_avatar(state: State<'_, Shared>) -> Result<Option<String>, String> {
     if !state.0.data.lock().await.account.connected { return Ok(None); }
-    let client = state.0.auth.lock().await.client.clone().ok_or("Telegram 尚未连接")?;
+    let (client, links) = {
+        let auth = state.0.auth.lock().await;
+        (auth.client.clone().ok_or("Telegram 尚未连接")?, auth.links.clone().ok_or("Telegram 尚未连接")?)
+    };
     let result = tokio::time::timeout(Duration::from_secs(8), async {
         let user = client.get_me().await.ok()?;
         let peer = user.to_ref().await.ok()??;
         let photo = client.iter_profile_photos(peer).next().await.ok()??;
-        telegram::thumbnail(&client, &grammers_client::media::Media::Photo(photo)).await
+        telegram::thumbnail(&links, &grammers_client::media::Media::Photo(photo)).await.and_then(|bytes| telegram::data_url(&bytes))
     }).await.unwrap_or(None);
     Ok(result)
 }
 
 #[tauri::command]
-pub async fn probe_telegram(state: State<'_, Shared>) -> Result<(), String> {
-    let mut auth = state.0.auth.lock().await;
-    let settings = state.0.data.lock().await.settings.clone();
-    validate_settings(&settings, true)?;
-    let client = auth.connect(&state.0.root, &settings).await?;
-    telegram::network(client.invoke(&grammers_tl_types::functions::help::GetConfig {})).await?;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn remove_download(
+pub async fn remove_downloads(
     app: AppHandle,
     state: State<'_, Shared>,
-    id: String,
+    ids: Vec<String>,
     delete_files: Option<bool>,
 ) -> Result<(), String> {
+    let ids: HashSet<String> = ids.into_iter().collect();
+    state.0.stop(&ids).await?;
     let running = state.0.running.lock().await;
     let mut data = state.0.data.lock().await;
-    let targets = crate::removal::removal_targets(&data.tasks, &id);
+    let (targets, remaining): (Vec<_>, Vec<_>) = data.tasks.iter().cloned().partition(|t| ids.contains(&t.id));
     if targets.iter().any(|t| running.contains_key(&t.id)) {
-        return Err("请先暂停整个任务，待下载停止后再删除。".into());
+        return Err("有下载还没有停下来，请稍后再试。".into());
     }
     if delete_files.unwrap_or(false) {
-        let remaining: Vec<_> = data.tasks.iter().filter(|t| !targets.iter().any(|target| target.id == t.id)).cloned().collect();
         crate::removal::delete_task_files(&targets, &remaining)?;
+    } else {
+        // Half a file is of no use without its record.
+        for task in targets.iter().filter(|t| t.status != Status::Completed) { discard_partial(task)?; }
     }
-    data.tasks.retain(|t| !targets.iter().any(|target| target.id == t.id));
+    data.tasks = remaining;
     drop(data);
     drop(running);
+    let thumbs = state.0.thumbs();
+    for path in targets.iter().filter_map(|t| t.thumbnail.as_deref()).map(Path::new).filter(|p| p.starts_with(&thumbs)) {
+        let _ = std::fs::remove_file(path);
+    }
     state.0.persist(&app).await
 }
 
@@ -86,21 +87,6 @@ pub async fn open_download(
 }
 
 #[tauri::command]
-pub async fn download_path_exists(state: State<'_, Shared>, path: String) -> Result<bool, String> {
-    let data = state.0.data.lock().await;
-    let target = Path::new(&path);
-    if target != Path::new(&data.settings.download_dir)
-        && !data.tasks.iter().any(|t| {
-            let file = Path::new(&t.output_path);
-            file == target || file.parent() == Some(target)
-        })
-    {
-        return Ok(false);
-    }
-    Ok(Path::new(&path).exists())
-}
-
-#[tauri::command]
 pub async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
     let parsed = url::Url::parse(&url).map_err(|_| "无效链接")?;
     if !matches!(parsed.scheme(), "https" | "http") {
@@ -112,8 +98,8 @@ pub async fn open_external_link(app: AppHandle, url: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub async fn snapshot(state: State<'_, Shared>) -> Result<Snapshot, String> {
-    Ok(state.0.data.lock().await.clone())
+pub async fn snapshot(app: AppHandle, state: State<'_, Shared>) -> Result<Snapshot, String> {
+    Ok(state.0.snapshot(&app).await)
 }
 
 pub(crate) fn validate_settings(settings: &Settings, require_api: bool) -> Result<(), String> {
@@ -184,6 +170,7 @@ pub async fn restore_session(app: AppHandle, state: State<'_, Shared>) -> Result
     let account = telegram::account(&telegram::network(client.get_me()).await?);
     state.0.data.lock().await.account = account.clone();
     state.0.emit(&app);
+    state.0.describe_telegram(app);
     Ok(account)
 }
 
@@ -262,6 +249,7 @@ pub async fn sign_in(
             let account = telegram::account(&user);
             state.0.data.lock().await.account = account.clone();
             state.0.emit(&app);
+            state.0.describe_telegram(app);
             Ok(AuthResult {
                 step: "connected".into(),
                 hint: String::new(),
@@ -328,6 +316,7 @@ pub async fn check_password(
             let account = telegram::account(&user);
             state.0.data.lock().await.account = account.clone();
             state.0.emit(&app);
+            state.0.describe_telegram(app);
             Ok(AuthResult {
                 step: "connected".into(),
                 hint: String::new(),
@@ -384,148 +373,128 @@ pub async fn preview_link(state: State<'_, Shared>, url: String) -> Result<Media
     provider.preview(&state.0, &url).await.map(|r| r.preview)
 }
 
-#[tauri::command]
-pub async fn enqueue_download(
-    app: AppHandle,
-    state: State<'_, Shared>,
-    url: String,
-    download_dir: Option<String>,
-    batch: Option<crate::models::DownloadBatch>,
-) -> Result<(), String> {
-    let input = url.split_whitespace().find(|s| s.starts_with("https://") || s.starts_with("http://")).unwrap_or(&url).trim_end_matches(['。', '，', ')', '）']);
+fn canonical(input: &str) -> Result<(&'static str, &'static str, String, String), String> {
+    let input = input.split_whitespace().find(|s| s.starts_with("https://") || s.starts_with("http://")).unwrap_or(input)
+        .trim_end_matches(['。', '，', ')', '）']);
     let provider = crate::providers::for_url(input)?;
     crate::providers::require_available(provider)?;
-    let (canonical, label) = if provider.info().id == "douyin" {
-        (crate::douyin_download::canonical(input)?, "抖音作品".to_string())
-    } else if provider.info().id == "xiaohongshu" {
-        (crate::xiaohongshu_download::canonical(input)?, "小红书作品".to_string())
-    } else if provider.info().id == "bilibili" {
-        (crate::bilibili_download::canonical(input)?, "Bilibili 视频".to_string())
-    } else {let link=crate::links::parse_link(input)?; (link.canonical, format!("消息 {}",link.message_id))};
-    let mut data = state.0.data.lock().await;
-    if data
-        .tasks
-        .iter()
-        .any(|t| t.url == canonical && t.status != Status::Canceled && (provider.info().id != "bilibili" || t.bilibili.as_ref().is_some_and(|s| s.kind == "video")))
-    {
-        return Err("这条消息已在下载列表中，请在原任务上继续或重试。".into());
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let folder = download_dir
-        .as_deref()
-        .unwrap_or(&data.settings.download_dir);
-    if !Path::new(folder).is_absolute() {
-        return Err("请选择有效的绝对下载路径".into());
-    }
-    let mut directory = Path::new(folder).to_path_buf();
-    if let Some(batch) = &batch {
-        if uuid::Uuid::parse_str(&batch.id).is_err() || batch.title.chars().count() > 200 {return Err("批量任务参数无效".into());}
-        directory = directory.join(format!("批量-{}",batch.id));
-    }
-    let output = directory.join(output_name(&id, "pending"));
-    let mut job = DownloadTask { topics: vec![], storage: None, xiaohongshu: (provider.info().id == "xiaohongshu").then(crate::xiaohongshu_download::default_selection),
-        bilibili: (provider.info().id == "bilibili").then(|| crate::bilibili_download::Selection {kind:"video".into(),format:None}),
-        discovery: None,
-        batch,
-        id,
-        platform: provider.info().id.into(),
-        url: canonical,
-        title: label.clone(),
-        file_name: format!("待解析 · {label}"),
-        thumbnail: None,
-        total_bytes: 0,
-        downloaded_bytes: 0,
-        speed: 0,
-        status: Status::Queued,
-        output_path: output.to_string_lossy().to_string(),
-        created_at: now(),
-        updated_at: now(),
-        error: None,
-        source: provider.info().name.into(),
-        media_id: 0,
+    let info = provider.info();
+    let (url, title) = match info.id {
+        "douyin" => (crate::douyin_download::canonical(input)?, "抖音作品".to_string()),
+        "xiaohongshu" => (crate::xiaohongshu_download::canonical(input)?, "小红书作品".to_string()),
+        "bilibili" => (crate::bilibili_download::canonical(input)?, "哔哩哔哩视频".to_string()),
+        _ => {
+            let link = crate::links::parse_link(input)?;
+            (link.canonical, format!("消息 {}", link.message_id))
+        }
     };
-    crate::storage_layout::initialize(&mut job, Path::new(folder), &data.tasks);
-    data.tasks.insert(0, job);
-    drop(data);
-    state.0.persist(&app).await
+    Ok((info.id, info.name, url, title))
+}
+
+/// Add links to the list without touching the network. Everything else happens in the queue.
+pub(crate) fn add_links(data: &mut Snapshot, urls: Vec<String>, force: bool, telegram: bool) -> Vec<AddResult> {
+    let root = Path::new(&data.settings.download_dir).to_path_buf();
+    let time = now();
+    let mut added: Vec<DownloadTask> = vec![];
+    // Most links are new; one lookup spares them a walk through the whole list.
+    let known: HashSet<String> = data.tasks.iter().flat_map(|t| [link_key(&t.url), link_key(&t.origin)]).map(String::from).collect();
+    let results = urls.into_iter().map(|input| {
+        let (platform, name, url, title) = match canonical(&input) {
+            Ok(link) => link,
+            Err(error) => return AddResult::error(&input, error),
+        };
+        if platform == "telegram" && !telegram { return AddResult::error(&input, "请先连接 Telegram".into()); }
+        let key = link_key(&url);
+        let same = |t: &DownloadTask| (link_key(&t.url) == key || link_key(&t.origin) == key)
+            && t.bilibili.as_ref().is_none_or(|s| s.kind == "video");
+        if let Some(task) = added.iter().find(|t| same(t)) {
+            return AddResult::existing(&input, Existing::Listed(task.id.clone()));
+        }
+        if !force && known.contains(key) {
+            if let Some(found) = data.existing(same) { return AddResult::existing(&input, found); }
+        }
+        let mut task = DownloadTask::queued(platform, name, url, title, &root);
+        task.created_at = time;
+        match platform {
+            "xiaohongshu" => task.xiaohongshu = Some(crate::xiaohongshu_download::default_selection()),
+            "bilibili" => task.bilibili = Some(crate::bilibili_download::Selection { kind: "video".into(), format: None }),
+            _ => (),
+        }
+        added.push(task);
+        AddResult::added(&input)
+    }).collect();
+    data.tasks.splice(0..0, added);
+    results
 }
 
 #[tauri::command]
-pub async fn control_download(
-    app: AppHandle,
-    state: State<'_, Shared>,
-    id: String,
-    action: String,
-) -> Result<(), String> {
-    let running = state.0.running.lock().await;
-    let mut data = state.0.data.lock().await;
-    if let Some(batch_id)=data.tasks.iter().find(|t|t.id==id && t.discovery.is_some()).and_then(|t|t.batch.as_ref()).map(|b|b.id.clone()) {
-        if !["pause","resume","cancel"].contains(&action.as_str()){return Err("未知任务操作".into());}
-        for task in data.tasks.iter_mut().filter(|t|t.batch.as_ref().is_some_and(|b|b.id==batch_id)) {
-            if matches!(task.status,Status::Completed|Status::Canceled){continue;}
-            match action.as_str(){
-                "pause"=>{if let Some(c)=running.get(&task.id){c.store(1,Ordering::SeqCst);}task.status=Status::Paused;task.speed=0;},
-                "resume"=>{if matches!(task.status,Status::Paused|Status::Failed){task.status=Status::Queued;task.error=None;}},
-                "cancel"=>{if let Some(c)=running.get(&task.id){c.store(2,Ordering::SeqCst);}task.status=Status::Canceled;task.speed=0;},
-                _=>{}
+pub async fn enqueue_links(app: AppHandle, state: State<'_, Shared>, urls: Vec<String>, force: Option<bool>) -> Result<Vec<AddResult>, String> {
+    if urls.is_empty() || urls.len() > 500 { return Err("每次请添加 1 至 500 个链接".into()); }
+    // Accept links while the saved login is still being restored.
+    let session = state.0.root.join("telegram.session.sqlite").exists();
+    let results = {
+        let mut data = state.0.data.lock().await;
+        if !Path::new(&data.settings.download_dir).is_absolute() { return Err("请选择有效的绝对下载路径".into()); }
+        let telegram = data.account.connected || session;
+        add_links(&mut data, urls, force.unwrap_or(false), telegram)
+    };
+    state.0.persist(&app).await?;
+    state.0.describe_telegram(app);
+    Ok(results)
+}
+
+/// Pause, resume or cancel any number of downloads in one step. Items the action does not
+/// apply to are left alone.
+#[tauri::command]
+pub async fn control_downloads(app: AppHandle, state: State<'_, Shared>, ids: Vec<String>, action: String) -> Result<(), String> {
+    if !["pause", "resume", "cancel"].contains(&action.as_str()) { return Err("未知任务操作".into()); }
+    let ids: HashSet<String> = ids.into_iter().collect();
+    let mut discard = vec![];
+    let mut disconnected = false;
+    {
+        let running = state.0.running.lock().await;
+        let mut data = state.0.data.lock().await;
+        let connected = data.account.connected;
+        // Acting on a scan also acts on everything it has found.
+        let batches: Vec<_> = data.tasks.iter().filter(|t| t.discovery.is_some() && ids.contains(&t.id))
+            .filter_map(|t| t.batch.as_ref().map(|b| b.id.clone())).collect();
+        for task in data.tasks.iter_mut().filter(|t| ids.contains(&t.id) || t.batch.as_ref().is_some_and(|b| batches.contains(&b.id))) {
+            if task.status == Status::Completed || (task.status == Status::Canceled && action != "resume") { continue; }
+            match action.as_str() {
+                "resume" => {
+                    if !matches!(task.status, Status::Paused | Status::Failed | Status::Canceled) { continue; }
+                    if task.platform == "telegram" && !connected { disconnected = true; continue; }
+                    task.status = Status::Queued;
+                    task.error = None;
+                }
+                "pause" => {
+                    if task.status == Status::Failed { continue; }
+                    if let Some(control) = running.get(&task.id) { control.store(1, Ordering::SeqCst); }
+                    task.status = Status::Paused;
+                }
+                _ => {
+                    match running.get(&task.id) {
+                        Some(control) => control.store(2, Ordering::SeqCst),
+                        None => discard.push(task.clone()),
+                    }
+                    task.status = Status::Canceled;
+                }
             }
-            task.updated_at=now();
-        }
-        drop(data);drop(running);return state.0.persist(&app).await;
-    }
-    let connected = data.account.connected;
-    let task = data
-        .tasks
-        .iter_mut()
-        .find(|t| t.id == id)
-        .ok_or("没有找到该任务")?;
-    if task.status == Status::Completed {
-        return Err("该任务已经完成。".into());
-    }
-    let mut remove_part = None;
-    let cleanup_bilibili = if action == "cancel" && !running.contains_key(&id) {Some(task.clone())} else {None};
-    match action.as_str() {
-        "pause" => {
-            if let Some(control) = running.get(&id) {
-                control.store(1, Ordering::SeqCst);
-            }
-            task.status = Status::Paused;
             task.speed = 0;
+            task.updated_at = now();
         }
-        "resume" => {
-            let provider = crate::providers::get(&task.platform)?;
-            crate::providers::require_available(provider)?;
-            if provider.info().id == "telegram" && provider.info().requires_account && !connected {
-                return Err("请先连接 Telegram".into());
-            }
-            if task.status == Status::Canceled {
-                return Err("任务已取消，请重新添加消息链接。".into());
-            }
-            if !matches!(task.status, Status::Paused | Status::Failed) {
-                return Err("该任务已经在队列中。".into());
-            }
-            task.status = Status::Queued;
-            task.error = None;
-        }
-        "cancel" => {
-            if let Some(control) = running.get(&id) {
-                control.store(2, Ordering::SeqCst);
-            } else {
-                remove_part = Some(part_path(task));
-            }
-            task.status = Status::Canceled;
-            task.speed = 0;
-        }
-        _ => return Err("未知任务操作".into()),
     }
-    task.updated_at = now();
-    drop(data);
-    drop(running);
-    if let Some(job) = cleanup_bilibili {crate::bilibili_download::cleanup(&job)?;crate::xiaohongshu_download::cleanup(&job)?;}
-    if let Some(path) = remove_part {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-    state.0.persist(&app).await
+    state.0.persist(&app).await?;
+    for task in &discard { discard_partial(task)?; }
+    if action == "resume" { state.0.describe_telegram(app); }
+    if disconnected { return Err("Telegram 任务未继续，请先连接 Telegram。".into()); }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_logs(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
+    let folder = crate::logging::directory(&state.0.root);
+    app.opener().open_path(folder.to_string_lossy().to_string(), None::<String>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -540,19 +509,14 @@ pub async fn reveal_download(
         .iter()
         .find(|t| t.id == id && t.status == Status::Completed)
         .ok_or("该文件尚未下载完成")?;
-    if task.discovery.is_some(){
-        let directory=Path::new(&task.output_path).parent().ok_or("任务目录无效")?;
-        return app.opener().open_path(directory.to_string_lossy().to_string(),None::<String>).map_err(|e|e.to_string());
+    if let (Some(_), Some(batch)) = (&task.discovery, &task.batch) {
+        // A scan has no file of its own; show where its works were saved.
+        let file = data.tasks.iter().find(|t| t.discovery.is_none() && t.status == Status::Completed
+            && t.batch.as_ref().is_some_and(|b| b.id == batch.id) && Path::new(&t.output_path).is_file()).ok_or("还没有下载完成的作品")?;
+        return app.opener().reveal_item_in_dir(&file.output_path).map_err(|e| e.to_string());
     }
     if !Path::new(&task.output_path).is_file() {
         return Err("文件已移动或删除。".into());
-    }
-    if task.batch.is_some() {
-        if let Some(layout) = &task.storage {
-            return app.opener().open_path(&layout.base, None::<String>).map_err(|e|e.to_string());
-        }
-        let folder = Path::new(&task.output_path).parent().and_then(Path::parent).ok_or("任务目录无效")?;
-        return app.opener().open_path(folder.to_string_lossy().to_string(), None::<String>).map_err(|e|e.to_string());
     }
     app.opener()
         .reveal_item_in_dir(&task.output_path)
@@ -570,68 +534,91 @@ pub async fn open_download_folder(app: AppHandle, state: State<'_, Shared>) -> R
         .map_err(|e| e.to_string())
 }
 
+/// Supported links in the clipboard that are not in the list yet. Other text never leaves here.
 #[tauri::command]
-pub async fn file_thumbnail(
-    state: State<'_, Shared>,
-    id: String,
-) -> Result<Option<String>, String> {
-    use base64::Engine;
-    use tokio::io::AsyncReadExt;
-    let task = state
-        .0
-        .data
-        .lock()
-        .await
-        .tasks
-        .iter()
-        .find(|t| t.id == id)
-        .cloned()
-        .ok_or("任务不存在")?;
-    if task.status != Status::Completed {
-        return Ok(None);
-    }
-    let ext = Path::new(&task.output_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !["jpg", "jpeg", "png", "webp"].contains(&ext.as_str()) {
-        return Ok(None);
-    }
-    let file = tokio::fs::File::open(&task.output_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    if file.metadata().await.map_err(|e| e.to_string())?.len() > LIMIT {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LIMIT {
-        return Ok(None);
-    }
-    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 13, 10, 26, 10]) {
-        "image/png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
-        "image/webp"
-    } else {
-        return Ok(None);
-    };
-    Ok(Some(format!(
-        "data:{};base64,{}",
-        mime,
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    )))
+pub async fn clipboard_links(state: State<'_, Shared>) -> Result<Vec<String>, String> {
+    if !state.0.data.lock().await.settings.watch_clipboard { return Ok(vec![]); }
+    let text = crate::system::clipboard_text().unwrap_or_default();
+    Ok(new_links(&*state.0.data.lock().await, &text))
 }
 
-#[tauri::command]
-pub fn list_platforms() -> Vec<crate::providers::ProviderInfo> {
-    crate::providers::catalog()
+fn new_links(data: &Snapshot, text: &str) -> Vec<String> {
+    static LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"https?://[^\s，。）)」】]+").unwrap());
+    let mut seen: HashSet<String> = data.tasks.iter().flat_map(|t| [link_key(&t.url), link_key(&t.origin)]).map(String::from).collect();
+    LINK.find_iter(text).filter_map(|link| {
+        let (_, _, url, _) = canonical(link.as_str()).ok()?;
+        seen.insert(link_key(&url).into()).then(|| link.as_str().to_string())
+    }).take(100).collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn workspace() -> Snapshot {
+        let root = std::env::temp_dir().join(format!("framefetch-add-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        Snapshot { settings: Settings { download_dir: root.to_string_lossy().into_owned(), concurrency: 4, ..Default::default() }, ..Default::default() }
+    }
+    fn status(results: &[AddResult]) -> Vec<AddStatus> { results.iter().map(|r| r.status).collect() }
+
+    #[test]
+    fn mixed_links_are_added_in_order_and_bad_ones_do_not_block_the_rest() {
+        let mut data = workspace();
+        let urls = ["https://t.me/demo/1", "https://example.com/x", "https://www.bilibili.com/video/BV1xx411c7mD", "https://t.me/s/demo/1", "分享 https://v.douyin.com/abc/ 复制打开"];
+        let results = add_links(&mut data, urls.map(String::from).to_vec(), false, true);
+        assert_eq!(status(&results), [AddStatus::Added, AddStatus::Error, AddStatus::Added, AddStatus::Active, AddStatus::Added]);
+        let platforms: Vec<_> = data.tasks.iter().map(|t| t.platform.as_str()).collect();
+        assert_eq!(platforms, ["telegram", "bilibili", "douyin"]);
+        assert!(data.tasks.iter().all(|t| t.status == Status::Queued && t.batch.is_none()));
+    }
+
+    #[test]
+    fn a_finished_link_prompts_only_while_its_file_exists() {
+        let mut data = workspace();
+        let link = || vec!["https://t.me/demo/1".to_string()];
+        add_links(&mut data, link(), false, true);
+        assert_eq!(status(&add_links(&mut data, link(), false, true)), [AddStatus::Active]);
+        let file = Path::new(&data.settings.download_dir).join("a.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        data.tasks[0].status = Status::Completed;
+        data.tasks[0].output_path = file.to_string_lossy().into_owned();
+        let id = data.tasks[0].id.clone();
+        let results = add_links(&mut data, link(), false, true);
+        assert_eq!((results[0].status, results[0].task_id.as_ref()), (AddStatus::Duplicate, Some(&id)));
+        // Choosing to download again keeps the first record and file.
+        assert_eq!(status(&add_links(&mut data, link(), true, true)), [AddStatus::Added]);
+        assert_eq!(data.tasks.len(), 2);
+        data.tasks.remove(0);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(status(&add_links(&mut data, link(), false, true)), [AddStatus::Added]);
+        assert_eq!(data.tasks.len(), 1);
+        assert_ne!(data.tasks[0].id, id);
+        let _ = std::fs::remove_dir_all(&data.settings.download_dir);
+    }
+
+    #[test]
+    fn clipboard_offers_only_new_supported_links() {
+        let mut data = workspace();
+        add_links(&mut data, vec!["https://t.me/demo/1".into()], false, true);
+        let text = "看这个 https://t.me/demo/1 和 https://t.me/demo/2，还有 https://t.me/demo/2 https://example.com/x https://v.douyin.com/abc/ 密码是 123";
+        assert_eq!(new_links(&data, text), ["https://t.me/demo/2", "https://v.douyin.com/abc/"]);
+        assert!(new_links(&data, "普通文字").is_empty());
+    }
+
+    #[test]
+    fn share_tokens_do_not_hide_duplicates() {
+        let mut data = workspace();
+        let link = |token: &str| vec![format!("https://www.xiaohongshu.com/explore/6aa7b8680000000025037390?xsec_token={token}")];
+        add_links(&mut data, link("a"), false, true);
+        assert_eq!(status(&add_links(&mut data, link("b"), false, true)), [AddStatus::Active]);
+    }
+
+    #[test]
+    fn telegram_links_need_an_account() {
+        let mut data = workspace();
+        let results = add_links(&mut data, vec!["https://t.me/demo/1".into()], false, false);
+        assert_eq!(status(&results), [AddStatus::Error]);
+        assert!(data.tasks.is_empty());
+    }
+}

@@ -1,6 +1,6 @@
 import { PlatformNotice } from "./PlatformNotice";
 import { useEffect, useState } from "react";
-import { ArrowRight, LoaderCircle, UserRound } from "lucide-react";
+import { LoaderCircle, UserRound } from "lucide-react";
 import { api, desktop } from "./bridge";
 import { PlatformCardHeader } from "./PlatformCardHeader";
 import { createPortal } from "react-dom";
@@ -41,8 +41,8 @@ export function DouyinCard({onConnectionChange}: {onConnectionChange?: (connecte
       {saved ? <><span className="connected-name douyin-account" title={profile?.name || "账号信息暂未获取"}>
         {profile?.avatar && !avatarFailed ? <img className="account-avatar" src={profile.avatar} alt="账号头像" referrerPolicy="no-referrer" onError={() => setAvatarFailed(true)}/> : <span className="account-avatar account-avatar-fallback"><UserRound size={17}/></span>}
         <span className="account-nickname">{profile?.name || "抖音账号"}</span>
-      </span><button className="text-button" disabled={busy} onClick={() => void logout()}>{busy ? "正在断开…" : "断开连接"}</button></>
-      : <button className="button secondary" disabled={busy} onClick={() => setQrOpen(true)}>{busy ? <LoaderCircle className="spin" size={16}/> : null}扫码登录<ArrowRight size={15}/></button>}
+      </span><button className="button" disabled={busy} onClick={() => void logout()}>{busy ? "正在断开…" : "断开连接"}</button></>
+      : <button className="button" disabled={busy} onClick={() => setQrOpen(true)}>{busy ? <LoaderCircle className="spin" size={16}/> : null}扫码登录</button>}
     </div>
     {qrOpen && createPortal(<DouyinQrModal onClose={() => setQrOpen(false)} onConnected={() => {setError("");setSaved(true); onConnectionChange?.(true); setQrOpen(false);}}/>, document.body)}
   </section>;

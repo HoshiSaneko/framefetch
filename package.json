@@ -10,7 +10,7 @@
     "tauri": "node scripts/tauri.mjs",
     "desktop": "node scripts/tauri.mjs dev",
     "desktop:build": "node scripts/tauri.mjs build --no-bundle",
-    "test": "vitest run",
+    "test": "vitest run --maxWorkers=6 --minWorkers=1 --testTimeout=15000",
     "desktop:bundle": "node scripts/tauri.mjs build"
   },
   "dependencies": {

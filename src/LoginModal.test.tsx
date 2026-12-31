@@ -33,6 +33,10 @@ const settings: Settings = {
   concurrency: 2,
   downloadDir: "C:\\Downloads",
   proxyUrl: "",
+  resumeOnStart: true,
+  notifyFinished: true,
+  watchClipboard: true,
+  keepRunning: true,
 };
 const code = (expiresAt = 130, token = "test"): QrLoginResult => ({
   step: "qr",
