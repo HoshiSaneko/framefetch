@@ -30,16 +30,16 @@ it("steps through the given files and offers their actions", async () => {
 });
 it("previews a JPEG as an image without video controls", async () => {
   vi.spyOn(api, "playbackPath").mockResolvedValue("photo-8172.jpg");
-  const {container} = render(<VideoPlayer task={{...designFixture().tasks[0], fileName: "photo-8172.jpg"}} onClose={vi.fn()} />);
+  const {baseElement} = render(<VideoPlayer task={{...designFixture().tasks[0], fileName: "photo-8172.jpg"}} onClose={vi.fn()} />);
   const image = await screen.findByRole("img");
   expect(image.getAttribute("src")).toContain("photo-8172.jpg");
-  expect(container.querySelector("video")).toBeNull();
+  expect(baseElement.querySelector("video")).toBeNull();
   expect(screen.queryByRole("slider", {name: "播放进度"})).toBeNull();
 });
 it("previews the hovered time without seeking the main video", async () => {
   vi.spyOn(api, "playbackPath").mockResolvedValue("movie.mp4");
-  const {container} = render(<VideoPlayer task={designFixture().tasks[0]} onClose={vi.fn()} />);
-  const main = container.querySelector("video")!;
+  const {baseElement} = render(<VideoPlayer task={designFixture().tasks[0]} onClose={vi.fn()} />);
+  const main = baseElement.querySelector("video")!;
   await waitFor(() => expect(main.getAttribute("src")).toContain("movie.mp4"));
   Object.defineProperty(main, "duration", {value: 120});
   main.currentTime = 10;
@@ -59,8 +59,8 @@ it("previews the hovered time without seeking the main video", async () => {
 });
 it("loads a local video, seeks, changes volume and stops on unmount", async () => {
   vi.spyOn(api, "playbackPath").mockResolvedValue("movie.mp4");
-  const {container, unmount} = render(<VideoPlayer task={designFixture().tasks[0]} onClose={vi.fn()} />);
-  const video = container.querySelector("video")!;
+  const {baseElement, unmount} = render(<VideoPlayer task={designFixture().tasks[0]} onClose={vi.fn()} />);
+  const video = baseElement.querySelector("video")!;
   await waitFor(() => expect(video.getAttribute("src")).toContain("movie.mp4"));
   Object.defineProperty(video, "duration", {value: 120});
   fireEvent.loadedMetadata(video);
@@ -78,9 +78,9 @@ it("offers an external player after a media decoding error", async () => {
   vi.spyOn(api, "playbackPath").mockResolvedValue("movie.mp4");
   const open = vi.spyOn(api, "openFile").mockResolvedValue();
   const task = designFixture().tasks[0];
-  const {container} = render(<VideoPlayer task={task} onClose={vi.fn()} />);
-  await waitFor(() => expect(container.querySelector("video")!.getAttribute("src")).toContain("movie.mp4"));
-  fireEvent.error(container.querySelector("video")!);
+  const {baseElement} = render(<VideoPlayer task={task} onClose={vi.fn()} />);
+  await waitFor(() => expect(baseElement.querySelector("video")!.getAttribute("src")).toContain("movie.mp4"));
+  fireEvent.error(baseElement.querySelector("video")!);
   fireEvent.click(screen.getByRole("button", {name: "系统播放器打开"}));
   expect(open).toHaveBeenCalledWith(task.id);
 });
@@ -92,7 +92,7 @@ it("remembers volume and mute across reopening and different videos", async () =
   fireEvent.click(screen.getByRole("button", {name:"静音"}));
   first.unmount();
   const reopened=render(<VideoPlayer task={{...designFixture().tasks[0],id:"another-video"}} onClose={vi.fn()}/>);
-  const video=reopened.container.querySelector("video")!;
+  const video=reopened.baseElement.querySelector("video")!;
   // Settings must already be applied while the file path is still loading.
   expect(video.volume).toBe(0.27);expect(video.muted).toBe(true);
   await waitFor(()=>expect(video.getAttribute("src")).toContain("movie.mp4"));
@@ -106,7 +106,7 @@ it("restores zero volume and tolerates invalid saved preferences", () => {
   for(const [stored,expected] of [['{"volume":0,"muted":false}',0],['broken-json',1],['{"volume":5}',1],['{"volume":-2}',0]] as const){
     localStorage.setItem("framefetch.previewAudio",stored);
     const view=render(<VideoPlayer task={designFixture().tasks[0]} onClose={vi.fn()}/>);
-    expect(view.container.querySelector("video")!.volume).toBe(expected);
+    expect(view.baseElement.querySelector("video")!.volume).toBe(expected);
     view.unmount();
   }
 });

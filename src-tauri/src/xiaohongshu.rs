@@ -272,7 +272,12 @@ pub async fn xiaohongshu_login_status(
     if attempt.is_some() {
         return Ok(read_status(&login).await?.unwrap_or_default());
     }
-    if crate::webview_url::current(&login).await?.as_str() == "about:blank" {
+    // A fresh WKWebView can drop callbacks until the first real navigation.
+    // Reuse a loaded session, but never redirect a visible verification page.
+    if let Some(status) = read_status(&login).await? {
+        return Ok(status);
+    }
+    if !login.is_visible().map_err(|e| e.to_string())? {
         login
             .navigate(HOME.parse().unwrap())
             .map_err(|e| e.to_string())?;

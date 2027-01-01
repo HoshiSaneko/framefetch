@@ -70,3 +70,15 @@ it("only suggests copied links and stays quiet about ignored ones", async () => 
   fireEvent.click(await screen.findByRole("button", { name: "加入下载" }));
   await waitFor(() => expect(enqueue).toHaveBeenCalledWith(["https://t.me/a/3"], false));
 });
+
+it.each(["关闭", "取消", "Escape"])("keeps the empty picker interactive and dismisses it via %s", async action => {
+  render(<main className="app-body"><AddBar douyin={false} onLogin={vi.fn()} onOpen={vi.fn()} onDone={vi.fn()}/></main>);
+  press("选择内容");
+  const dialog = await screen.findByRole("dialog", { name: "选择内容" });
+  expect(screen.getByRole("main").hasAttribute("inert")).toBe(true);
+  expect(dialog.closest("[inert]")).toBeNull();
+  if (action === "Escape") fireEvent.keyDown(document, { key: action });
+  else press(action);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("main").hasAttribute("inert")).toBe(false);
+});

@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useDialogMotion } from "./winuiMotion";
 export function Modal({
@@ -74,7 +75,8 @@ export function Modal({
       previous?.focus();
     };
   }, []);
-  return (
+  // Keep dialogs outside the inert background, even when opened from inside it.
+  return createPortal(
     <div
       ref={backdrop}
       className="modal-backdrop"
@@ -102,7 +104,8 @@ export function Modal({
         {subtitle && <p className="modal-subtitle">{subtitle}</p>}
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
